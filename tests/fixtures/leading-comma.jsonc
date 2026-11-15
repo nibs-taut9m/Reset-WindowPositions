@@ -1,0 +1,7 @@
+{
+  "browser": {
+    "stay": [1]
+  , "window_placement": { "left": 2 }
+  , "also": [3]
+  }
+}

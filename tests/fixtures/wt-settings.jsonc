@@ -1,0 +1,5 @@
+{
+    // "initialPosition": "8,8",
+    "initialPosition": "0,0",
+    "profiles": { "list": [ { "name": "A" } ] }
+}
