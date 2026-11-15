@@ -2,27 +2,27 @@
 
 **English** | [简体中文](README_zh-CN.md)
 
-A PowerShell utility to reset saved window positions and sizes across Windows 10/11 native components, UWP / WinUI 3 apps, multi-monitor setups, and major desktop applications.
+A PowerShell utility to reset saved window positions and sizes across Windows 10/11 native components, UWP / WinUI 3 apps, and major desktop applications.
 
 Designed to fix off-screen windows, stuck Microsoft Store window sizes, and broken File Explorer layouts caused by external monitor hot-plugging, DPI scaling changes, or improper shutdowns.
 
 ## Features
 
-- **Windows Shell & ShellBags**: Clears legacy Win32 window placement streams, folder view layouts, and taskbar restore coordinates.
-- **UWP / WinUI 3 Modern Apps**: Mounts sandbox `settings.dat` hives to erase `ApplicationView` and `Helium` window bounds while preserving account logins and app settings.
-- **Multi-Monitor Topology Cache**: Resets monitor connectivity, configuration, and DPI scale factor position memory under `GraphicsDrivers`.
-- **Major Desktop Applications**: Surgically removes window placement keys from JSON/INI configs (automatically creates `.bak` backups and writes UTF-8 without BOM), leaving bookmarks, extensions, and tasks intact:
-  - Chromium-based browsers (Microsoft Edge, Google Chrome, Brave, Vivaldi)
-  - Visual Studio Code
-  - Windows Terminal
-  - Generic Electron apps (`window-state.json`, `bounds-info.json`, etc.)
-  - qBittorrent
+- **Windows Shell & ShellBags**: Clears legacy Win32 window placement streams, folder view layouts, and taskbar restore coordinates. Before those keys are deleted, the script exports them with `reg export` into a new timestamped folder, `backups\<yyyyMMdd-HHmmss>\`, next to the script. Existing backup folders are not overwritten. Pinned taskbar items under `Taskband\AuxilliaryPins` are left alone. Desktop icon positions can be reset as a side effect of the Streams / ShellBags cleanup.
+- **UWP / WinUI 3 apps**: Mounts each package `Settings\settings.dat` and deletes `LocalState\ApplicationView`. When `SystemAppData\Helium\User.dat` is present, that hive is mounted separately and only window-related data is removed: keys named `ApplicationView`, and keys or values named `iWindowPos*`. The script does not delete an entire hive. Hive paths passed to `reg` are separate quoted arguments. Each package gets its own temporary hive name. If a hive cannot be unloaded, later packages are not loaded on that same name. The summary reports how many packages were loaded, cleaned, or skipped because the file was in use or the operation failed.
+- **Multi-monitor topology cache (opt-in)**: `-ResetDisplayTopology` exports and then clears the subkeys under `GraphicsDrivers\Configuration`, `Connectivity`, and `ScaleFactors`. This does not run unless the switch is present, and it does not run together with `-OnlyUWP`.
+- **Desktop applications**: Removes specific window-placement properties from JSON, JSONC, and INI text. The rest of the file is preserved, including comments, key order, and unrelated values. A `.bak` copy is created beside the file only when that `.bak` does not already exist, and the file is written as UTF-8 without a BOM.
+  - Chromium browsers: Microsoft Edge, Google Chrome, Brave, Vivaldi, Opera, and Opera GX. Only `browser.window_placement`, `browser.window_placement_popup`, and `browser.app_window_placement` are removed. Opera is closed only in the same mode that edits its preferences.
+  - Visual Studio Code: `windowsState` in `%APPDATA%\Code\User\globalStorage\storage.json`.
+  - Windows Terminal stable (`Microsoft.WindowsTerminal_8wekyb3d8bbwe`) and preview (`Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe`): `initialPosition` at the root of `settings.json` when it can be edited safely; `initialPosition` and `initialSize` inside `persistedWindowLayouts` in `state.json` and `elevated-state.json`. Other state, including `dismissedMessages` and tab layouts, is kept. If a JSONC file cannot be edited safely, it is skipped and reported.
+  - Generic Electron apps: `window-state.json`, `bounds-info.json`, `window-state-main.json`, and `.window-state.json` under AppData, up to three directory levels down. Each file is copied to `.bak` first, under the same one-time backup rule, and then deleted.
+  - qBittorrent: lines containing `Geometry=`.
 
 ## Requirements
 
 - Windows 10 or Windows 11
 - PowerShell 5.1 or PowerShell 7+
-- **Administrator privileges** (required to modify `HKLM` registry keys and mount UWP registry hives)
+- **Administrator privileges** (required to change `HKLM\...\Winlogon\AutoRestartShell`, mount UWP hives, and, when requested, edit `HKLM` GraphicsDrivers keys)
 
 ## Usage
 
@@ -34,25 +34,40 @@ Designed to fix off-screen windows, stuck Microsoft Store window sizes, and brok
 3. Run the script (`Reset-WindowPositions.ps1` for English or `Reset-WindowPositions_zh-CN.ps1` for Simplified Chinese):
 
 ```powershell
-# Standard mode (prompts for confirmation before closing apps)
+# Standard mode. Prompts before closing apps. Does not reset display topology.
 .\Reset-WindowPositions.ps1
 
-# Skip confirmation prompt
+# Skip the confirmation prompt
 .\Reset-WindowPositions.ps1 -Force
 
-# Reset only native Windows components and UWP apps (keeps browsers and VS Code open)
+# Native Windows components and UWP apps only. Browsers, VS Code, and qBittorrent stay open.
 .\Reset-WindowPositions.ps1 -SkipThirdParty
 
-# Reset only UWP / WinUI 3 apps (e.g., Microsoft Store)
+# UWP hives, session view caches, and Windows Terminal state only.
+# Explorer is not stopped or started.
 .\Reset-WindowPositions.ps1 -OnlyUWP
+
+# Also export and clear GraphicsDrivers topology caches. Ignored with -OnlyUWP.
+.\Reset-WindowPositions.ps1 -ResetDisplayTopology
 ```
 
 4. **Sign out of Windows or reboot** afterward to clear residual Desktop Window Manager (DWM) in-memory caches.
 
 ## Notes
 
-- Step 1 forcefully terminates `explorer.exe`, browsers, VS Code, and qBittorrent to prevent in-memory window coordinates from overwriting disk upon exit. Save all open work beforehand.
+- The confirmation text lists only the processes that this combination of switches will close. `-OnlyUWP` and `-SkipThirdParty` do not claim that browsers and VS Code will be closed.
+- Outside `-OnlyUWP`, the script reads `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\AutoRestartShell`, sets it to `0`, stops `explorer.exe`, and waits until that process is actually gone (stopping it again if it returns). ShellBags are not deleted while Explorer is still running. A `finally` block restores the original `AutoRestartShell` value and starts Explorer only when it is not already running, including when a later step fails.
+- If the script is running inside Windows Terminal (`WT_SESSION` is set), `WindowsTerminal` and `OpenConsole` are not stopped. Open Terminal windows may write their window state back when they exit. Otherwise those processes are stopped before the Terminal state files are edited.
+- The script ends with a count of succeeded, skipped, and failed steps. It does not report that the reset completed successfully when work was skipped or failed. The process exit code is `1` when any step failed.
 - Review the script before running it in production environments.
+
+## Tests
+
+JSON/JSONC edits are covered by `tests\Remove-JsoncProperties.Tests.ps1` and the files in `tests\fixtures\`. On PowerShell 7:
+
+```powershell
+pwsh -NoProfile -File .\tests\Remove-JsoncProperties.Tests.ps1
+```
 
 ## License
 

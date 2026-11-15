@@ -1,9 +1,7 @@
-# Logs and configuration backups / 日志与配置备份
 *.log
 *.bak
 *.reg
 
-# OS generated files / 操作系统生成文件
 Thumbs.db
 Desktop.ini
 .DS_Store
