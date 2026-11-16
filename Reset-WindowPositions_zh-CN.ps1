@@ -41,7 +41,7 @@ $Ui = @{
     WarnSkipThird               = '此操作将关闭资源管理器、Microsoft Store（WinStore.App）和 ApplicationFrameHost。浏览器、VS Code 和 qBittorrent 会保持打开。'
     WarnOnlyUwp                 = '此操作将关闭正在运行的 Microsoft Store（WinStore.App）和 ApplicationFrameHost。资源管理器、浏览器、VS Code 和 qBittorrent 会保持打开。'
     WarnWillCloseTerminal       = '若 Windows Terminal 或 OpenConsole 正在运行，将会关闭它们。'
-    WarnInsideTerminal          = '当前会话正在 Windows Terminal 中运行，因此不会关闭 Windows Terminal 和 OpenConsole。已打开的终端窗口可能在退出时把窗口状态写回去。'
+    WarnInsideTerminal          = '当前会话正在 Windows Terminal 中运行，因此不会关闭 Windows Terminal 和 OpenConsole，并且在终端仍在运行时不会编辑 Terminal 状态文件。'
     WarnSaveWork                = '请先保存所有未保存的工作。'
     StepProcesses               = '[1/6] 正在停止目标进程...'
     StepShell                   = '[2/6] 正在清理资源管理器、ShellBags 与传统窗口位置流...'
@@ -66,7 +66,7 @@ $Ui = @{
     AutoRestartRestoreFailed    = '无法恢复 Winlogon AutoRestartShell。错误：{0}。原先是否存在该值：{1}。类型：{2}。值：{3}。请手动恢复 HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\AutoRestartShell。'
     ProcessesStopRequested      = '已请求停止这些进程：{0}'
     ProcessesStillRunning       = '发出停止请求后，这些进程仍在运行：{0}'
-    TerminalLeftOpen            = '因为设置了 WT_SESSION，所以没有关闭 Windows Terminal。已打开的终端窗口可能在退出时把窗口状态写回去。'
+    TerminalLeftOpen            = '因为设置了 WT_SESSION，所以没有关闭 Windows Terminal。在终端仍在运行时，不会编辑 Terminal 状态文件。'
     ExplorerStopped             = '资源管理器已停止，并且在开始清理其注册表项时仍然处于停止状态。'
     ExplorerStopFailed          = '多次尝试后，资源管理器仍在运行。'
     ExplorerRestarted           = '资源管理器当时没有运行，因此已重新启动它。'
@@ -83,10 +83,13 @@ $Ui = @{
     UwpInUse                    = 'UWP 配置单元因文件正在使用而跳过：{0}'
     UwpDetail                   = 'UWP 配置单元错误：{0}'
     UwpStopped                  = '因为有配置单元未能卸载，已停止继续加载 UWP 配置单元：{0}'
+    UwpSkippedProcesses         = '因为这些进程仍在运行，已跳过 UWP 配置单元清理：{0}'
     WtSummary                   = 'Windows Terminal 文件已更新：{0}。未改动：{1}。'
     WtNone                      = '未找到 Windows Terminal 正式版或预览版的 LocalState 文件。'
     WtUnsafe                    = '已跳过无法安全编辑的 Windows Terminal 文件：{0}（{1}）'
     WtFailed                    = '更新 Windows Terminal 文件失败：{0}（{1}）'
+    WtSkippedLive               = '因为当前会话正在 Windows Terminal（WT_SESSION）中运行，未编辑 Windows Terminal 状态文件。请先关闭 Terminal，或从 conhost / powershell.exe 运行。'
+    WtSkippedProcesses          = '因为这些进程仍在运行，已跳过 Windows Terminal 状态清理：{0}'
     DisplayCleanup              = '已导出并清理显示器拓扑缓存。备份目录：{0}。删除的子项：{1}。'
     DisplayCleanupFailed        = '清理显示器拓扑失败：{0}'
     DisplaySkippedNotRequested  = '未更改显示器拓扑。若要导出并清除 GraphicsDrivers 的 Configuration、Connectivity 和 ScaleFactors，请加上 -ResetDisplayTopology。'
@@ -97,10 +100,12 @@ $Ui = @{
     ChromiumNone                = '未找到 Chromium 或 Opera 的首选项文件。'
     ChromiumUnsafe              = '已跳过无法安全编辑的 Chromium 或 Opera 首选项：{0}（{1}）'
     ChromiumFailed              = '更新 Chromium 或 Opera 首选项失败：{0}（{1}）'
+    ChromiumSkippedProcesses    = '因为这些进程仍在运行，已跳过 Chromium 与 Opera 首选项清理：{0}'
     VsCodeSummary               = 'VS Code storage.json 已更新：{0}。未改动：{1}。'
     VsCodeNone                  = '未找到 VS Code storage.json。'
     VsCodeUnsafe                = '已跳过无法安全编辑的 VS Code storage.json：{0}（{1}）'
     VsCodeFailed                = '更新 VS Code storage.json 失败：{0}（{1}）'
+    VsCodeSkippedProcesses      = '因为这些进程仍在运行，已跳过 VS Code storage.json 清理：{0}'
     ElectronSummary             = '已备份（仅当 .bak 尚不存在时）并删除 Electron 窗口状态文件：{0}'
     ElectronNone                = '未找到 Electron 窗口状态文件。'
     ElectronFailed              = '备份或删除 Electron 窗口状态文件失败：{0}（{1}）'
@@ -108,6 +113,7 @@ $Ui = @{
     QbUnchanged                 = 'qBittorrent.ini 中没有需要删除的 Geometry 行。'
     QbNone                      = '未找到 qBittorrent.ini。'
     QbFailed                    = '更新 qBittorrent.ini 失败：{0}'
+    QbSkippedProcesses          = '因为这些进程仍在运行，已跳过 qBittorrent Geometry 清理：{0}'
     Unexpected                  = '意外错误：{0}'
 }
 # UI-REGION-END
@@ -984,7 +990,6 @@ function Start-ExplorerIfNotRunning {
 
 function Stop-ImageNames {
     param([string[]]$Names)
-    $still = New-Object System.Collections.Generic.List[string]
     foreach ($name in @($Names)) {
         if ([string]::IsNullOrEmpty([string]$name)) {
             continue
@@ -1006,16 +1011,25 @@ function Stop-ImageNames {
         }
     }
     Start-Sleep -Milliseconds 300
+    return @(Get-RunningImageNames -Names $Names)
+}
+
+function Get-RunningImageNames {
+    param([string[]]$Names)
+    $running = New-Object System.Collections.Generic.List[string]
     foreach ($name in @($Names)) {
         if ([string]::IsNullOrEmpty([string]$name)) {
             continue
         }
         $procName = $name -replace '\.exe$', ''
-        if (Test-ProcessRunning -Name $procName) {
-            [void]$still.Add($procName)
+        if ([string]::IsNullOrEmpty($procName)) {
+            continue
+        }
+        if ((Test-ProcessRunning -Name $procName) -and ($running -notcontains $procName)) {
+            [void]$running.Add($procName)
         }
     }
-    return @($still.ToArray())
+    return @($running.ToArray())
 }
 
 function Clear-ExplorerWindowRegistry {
@@ -1025,6 +1039,8 @@ function Clear-ExplorerWindowRegistry {
         'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Streams',
         'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StreamMRU',
         'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\WindowPosition',
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3',
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\MMStuckRects3',
         'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\BagMRU',
         'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags',
         'HKCU:\Software\Microsoft\Windows\Shell\BagMRU',
@@ -1035,6 +1051,8 @@ function Clear-ExplorerWindowRegistry {
         'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Streams',
         'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StreamMRU',
         'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\WindowPosition',
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3',
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\MMStuckRects3',
         'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\BagMRU',
         'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags',
         'HKCU:\Software\Microsoft\Windows\Shell\BagMRU',
@@ -1626,15 +1644,16 @@ try {
             [void]$processNames.Add($procName)
         }
     }
-    $stillRunning = @(Stop-ImageNames -Names $processNames.ToArray())
+    $null = @(Stop-ImageNames -Names $processNames.ToArray())
+    if ($processNames.Count -gt 0) {
+        Start-Sleep -Seconds 1
+    }
+    $stillRunning = @(Get-RunningImageNames -Names $processNames.ToArray())
     if ($stillRunning.Count -gt 0) {
         Add-WorkItem -List $work -Status 'Failed' -Code 'ProcessesStillRunning' -Subject ($stillRunning -join ', ')
     }
     else {
         Add-WorkItem -List $work -Status 'Succeeded' -Code 'ProcessesStopRequested' -Subject (($processNames.ToArray()) -join ', ')
-    }
-    if ($processNames.Count -gt 0) {
-        Start-Sleep -Seconds 1
     }
 
     $explorerGone = $false
@@ -1689,47 +1708,64 @@ try {
     catch {
         Add-WorkItem -List $work -Status 'Failed' -Code 'SessionCachesFailed' -Subject $_.Exception.Message
     }
-    try {
-        $uwp = Clear-UwpWindowHives
-        if ($uwp.Attempted -eq 0) {
-            Add-WorkItem -List $work -Status 'Skipped' -Code 'UwpNone' -Subject ''
+    $uwpStill = @(Get-RunningImageNames -Names @('WinStore.App', 'ApplicationFrameHost'))
+    if ($uwpStill.Count -gt 0) {
+        Add-WorkItem -List $work -Status 'Failed' -Code 'UwpSkippedProcesses' -Subject ($uwpStill -join ', ')
+    }
+    else {
+        try {
+            $uwp = Clear-UwpWindowHives
+            if ($uwp.Attempted -eq 0) {
+                Add-WorkItem -List $work -Status 'Skipped' -Code 'UwpNone' -Subject ''
+            }
+            else {
+                $uwpStatus = 'Succeeded'
+                if ($uwp.Failed -gt 0) {
+                    $uwpStatus = 'Failed'
+                }
+                elseif ($uwp.Skipped -gt 0) {
+                    $uwpStatus = 'Skipped'
+                }
+                Add-WorkItem -List $work -Status $uwpStatus -Code 'UwpSummary' -Subject (New-Detail -Parts @(
+                        [string]$uwp.Attempted,
+                        [string]$uwp.Loaded,
+                        [string]$uwp.Cleaned,
+                        [string]$uwp.Skipped,
+                        [string]$uwp.SkippedInUse,
+                        [string]$uwp.Failed
+                    ))
+            }
+            foreach ($note in @($uwp.InUseNotes)) {
+                Add-WorkItem -List $work -Status 'Skipped' -Code 'UwpInUse' -Subject ([string]$note)
+            }
+            foreach ($note in @($uwp.FailureNotes)) {
+                Add-WorkItem -List $work -Status 'Failed' -Code 'UwpDetail' -Subject ([string]$note)
+            }
+            foreach ($note in @($uwp.StoppedNotes)) {
+                Add-WorkItem -List $work -Status 'Failed' -Code 'UwpStopped' -Subject ([string]$note)
+            }
+        }
+        catch {
+            Add-WorkItem -List $work -Status 'Failed' -Code 'UwpDetail' -Subject $_.Exception.Message
+        }
+    }
+    if ($insideTerminal) {
+        Add-WorkItem -List $work -Status 'Skipped' -Code 'WtSkippedLive' -Subject ''
+    }
+    else {
+        $wtStill = @(Get-RunningImageNames -Names @('WindowsTerminal', 'OpenConsole'))
+        if ($wtStill.Count -gt 0) {
+            Add-WorkItem -List $work -Status 'Failed' -Code 'WtSkippedProcesses' -Subject ($wtStill -join ', ')
         }
         else {
-            $uwpStatus = 'Succeeded'
-            if ($uwp.Failed -gt 0) {
-                $uwpStatus = 'Failed'
+            try {
+                $wtResults = @(Clear-WindowsTerminalWindowState)
+                Add-FileEditResults -List $work -SummaryCode 'WtSummary' -NoneCode 'WtNone' -UnsafeCode 'WtUnsafe' -FailedCode 'WtFailed' -Results $wtResults
             }
-            elseif ($uwp.Skipped -gt 0) {
-                $uwpStatus = 'Skipped'
+            catch {
+                Add-WorkItem -List $work -Status 'Failed' -Code 'WtFailed' -Subject (New-Detail -Parts @('', $_.Exception.Message))
             }
-            Add-WorkItem -List $work -Status $uwpStatus -Code 'UwpSummary' -Subject (New-Detail -Parts @(
-                    [string]$uwp.Attempted,
-                    [string]$uwp.Loaded,
-                    [string]$uwp.Cleaned,
-                    [string]$uwp.Skipped,
-                    [string]$uwp.SkippedInUse,
-                    [string]$uwp.Failed
-                ))
         }
-        foreach ($note in @($uwp.InUseNotes)) {
-            Add-WorkItem -List $work -Status 'Skipped' -Code 'UwpInUse' -Subject ([string]$note)
-        }
-        foreach ($note in @($uwp.FailureNotes)) {
-            Add-WorkItem -List $work -Status 'Failed' -Code 'UwpDetail' -Subject ([string]$note)
-        }
-        foreach ($note in @($uwp.StoppedNotes)) {
-            Add-WorkItem -List $work -Status 'Failed' -Code 'UwpStopped' -Subject ([string]$note)
-        }
-    }
-    catch {
-        Add-WorkItem -List $work -Status 'Failed' -Code 'UwpDetail' -Subject $_.Exception.Message
-    }
-    try {
-        $wtResults = @(Clear-WindowsTerminalWindowState)
-        Add-FileEditResults -List $work -SummaryCode 'WtSummary' -NoneCode 'WtNone' -UnsafeCode 'WtUnsafe' -FailedCode 'WtFailed' -Results $wtResults
-    }
-    catch {
-        Add-WorkItem -List $work -Status 'Failed' -Code 'WtFailed' -Subject (New-Detail -Parts @('', $_.Exception.Message))
     }
 
     if ($OnlyUWP) {
@@ -1770,19 +1806,31 @@ try {
     }
     else {
         Write-Host $Ui.StepThird -ForegroundColor Yellow
-        try {
-            $browserResults = @(Clear-ChromiumWindowPlacement)
-            Add-FileEditResults -List $work -SummaryCode 'ChromiumSummary' -NoneCode 'ChromiumNone' -UnsafeCode 'ChromiumUnsafe' -FailedCode 'ChromiumFailed' -Results $browserResults
+        $chromiumStill = @(Get-RunningImageNames -Names @('msedge', 'chrome', 'brave', 'vivaldi', 'opera'))
+        if ($chromiumStill.Count -gt 0) {
+            Add-WorkItem -List $work -Status 'Failed' -Code 'ChromiumSkippedProcesses' -Subject ($chromiumStill -join ', ')
         }
-        catch {
-            Add-WorkItem -List $work -Status 'Failed' -Code 'ChromiumFailed' -Subject (New-Detail -Parts @('', $_.Exception.Message))
+        else {
+            try {
+                $browserResults = @(Clear-ChromiumWindowPlacement)
+                Add-FileEditResults -List $work -SummaryCode 'ChromiumSummary' -NoneCode 'ChromiumNone' -UnsafeCode 'ChromiumUnsafe' -FailedCode 'ChromiumFailed' -Results $browserResults
+            }
+            catch {
+                Add-WorkItem -List $work -Status 'Failed' -Code 'ChromiumFailed' -Subject (New-Detail -Parts @('', $_.Exception.Message))
+            }
         }
-        try {
-            $vsResults = @(Clear-VsCodeWindowState)
-            Add-FileEditResults -List $work -SummaryCode 'VsCodeSummary' -NoneCode 'VsCodeNone' -UnsafeCode 'VsCodeUnsafe' -FailedCode 'VsCodeFailed' -Results $vsResults
+        $vsStill = @(Get-RunningImageNames -Names @('Code'))
+        if ($vsStill.Count -gt 0) {
+            Add-WorkItem -List $work -Status 'Failed' -Code 'VsCodeSkippedProcesses' -Subject ($vsStill -join ', ')
         }
-        catch {
-            Add-WorkItem -List $work -Status 'Failed' -Code 'VsCodeFailed' -Subject (New-Detail -Parts @('', $_.Exception.Message))
+        else {
+            try {
+                $vsResults = @(Clear-VsCodeWindowState)
+                Add-FileEditResults -List $work -SummaryCode 'VsCodeSummary' -NoneCode 'VsCodeNone' -UnsafeCode 'VsCodeUnsafe' -FailedCode 'VsCodeFailed' -Results $vsResults
+            }
+            catch {
+                Add-WorkItem -List $work -Status 'Failed' -Code 'VsCodeFailed' -Subject (New-Detail -Parts @('', $_.Exception.Message))
+            }
         }
         try {
             $electron = Clear-ElectronWindowStateFiles
@@ -1799,23 +1847,29 @@ try {
         catch {
             Add-WorkItem -List $work -Status 'Failed' -Code 'ElectronFailed' -Subject (New-Detail -Parts @('', $_.Exception.Message))
         }
-        try {
-            $qb = Clear-QBittorrentGeometry
-            if ($qb.Status -eq 'Updated') {
-                Add-WorkItem -List $work -Status 'Succeeded' -Code 'QbUpdated' -Subject ''
-            }
-            elseif ($qb.Status -eq 'Unchanged') {
-                Add-WorkItem -List $work -Status 'Succeeded' -Code 'QbUnchanged' -Subject ''
-            }
-            elseif ($qb.Status -eq 'Missing') {
-                Add-WorkItem -List $work -Status 'Skipped' -Code 'QbNone' -Subject ''
-            }
-            else {
-                Add-WorkItem -List $work -Status 'Failed' -Code 'QbFailed' -Subject ([string]$qb.Error)
-            }
+        $qbStill = @(Get-RunningImageNames -Names @('qbittorrent'))
+        if ($qbStill.Count -gt 0) {
+            Add-WorkItem -List $work -Status 'Failed' -Code 'QbSkippedProcesses' -Subject ($qbStill -join ', ')
         }
-        catch {
-            Add-WorkItem -List $work -Status 'Failed' -Code 'QbFailed' -Subject $_.Exception.Message
+        else {
+            try {
+                $qb = Clear-QBittorrentGeometry
+                if ($qb.Status -eq 'Updated') {
+                    Add-WorkItem -List $work -Status 'Succeeded' -Code 'QbUpdated' -Subject ''
+                }
+                elseif ($qb.Status -eq 'Unchanged') {
+                    Add-WorkItem -List $work -Status 'Succeeded' -Code 'QbUnchanged' -Subject ''
+                }
+                elseif ($qb.Status -eq 'Missing') {
+                    Add-WorkItem -List $work -Status 'Skipped' -Code 'QbNone' -Subject ''
+                }
+                else {
+                    Add-WorkItem -List $work -Status 'Failed' -Code 'QbFailed' -Subject ([string]$qb.Error)
+                }
+            }
+            catch {
+                Add-WorkItem -List $work -Status 'Failed' -Code 'QbFailed' -Subject $_.Exception.Message
+            }
         }
     }
 }
