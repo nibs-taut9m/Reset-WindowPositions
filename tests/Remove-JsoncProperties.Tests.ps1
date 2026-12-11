@@ -143,7 +143,9 @@ foreach ($needle in @(
         'ConvertFrom-Json',
         'ConvertTo-Json',
         'AuxilliaryPins',
-        'Stop-Process -Name explorer'
+        'Stop-Process -Name explorer',
+        '$blocked = $true',
+        'UwpStopped'
     )) {
     Assert-True "scripts do not contain $needle" (($enText.IndexOf($needle) -lt 0) -and ($zhText.IndexOf($needle) -lt 0)) $needle
 }
@@ -160,7 +162,9 @@ foreach ($needle in @(
         'iWindowPos',
         'WT_SESSION',
         'taskkill.exe',
-        'ResetDisplayTopology'
+        'ResetDisplayTopology',
+        'RegistryView]::Registry64',
+        'Open-WinlogonKeyForWrite'
     )) {
     Assert-True "both scripts contain $needle" (($enText.Contains($needle)) -and ($zhText.Contains($needle))) $needle
 }
@@ -420,10 +424,11 @@ try {
     $ini = Join-Path $env:AppData 'qBittorrent\qBittorrent.ini'
     [System.IO.File]::WriteAllText($ini, "[General]`r`nGeometry=abc`r`nDownloads=1`r`n")
     $qb = Clear-QBittorrentGeometry
-    Assert-Equal 'qbittorrent updated' $qb.Status 'Updated'
+    Assert-equal 'qbittorrent updated' $qb.Status 'Updated'
     $iniText = [System.IO.File]::ReadAllText($ini)
     Assert-True 'geometry line removed' ($iniText -notmatch 'Geometry=') $iniText
     Assert-True 'downloads line kept' ($iniText.Contains('Downloads=1')) $iniText
+    Assert-True 'qbittorrent keeps trailing CRLF' ($iniText.EndsWith("`r`n")) $iniText
     Assert-True 'qb bak has geometry' ([System.IO.File]::ReadAllText($ini + '.bak').Contains('Geometry=abc')) ''
 
     $env:AppData = $previousAppData
@@ -449,6 +454,10 @@ finally {
 
 Assert-Equal 'HKCU path conversion' (ConvertTo-RegExePath -PsPath 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags') 'HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags'
 Assert-Equal 'HKLM path conversion' (ConvertTo-RegExePath -PsPath 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Configuration') 'HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Configuration'
+Assert-True 'access denied is unavailable' (Test-RegAccessUnavailable -Text ('ERROR: Access is denied.' + [char]10 + 'System.Management.Automation.RemoteException')) 'Access is denied'
+Assert-True 'chinese access denied is unavailable' (Test-RegAccessUnavailable -Text ([string]([char]0x62D2) + [char]0x7EDD + [char]0x8BBF + [char]0x95EE + [char]0x3002)) 'denied-zh'
+Assert-True 'sharing violation is unavailable' (Test-RegAccessUnavailable -Text 'The process cannot access the file because it is being used by another process.') 'sharing'
+Assert-True 'unrelated reg error is available' (-not (Test-RegAccessUnavailable -Text 'ERROR: Invalid key name.')) 'Invalid key name'
 
 $backupRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('rwp-bak-' + [guid]::NewGuid().ToString('N'))
 try {

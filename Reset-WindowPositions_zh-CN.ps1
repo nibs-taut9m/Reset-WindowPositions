@@ -82,7 +82,6 @@ $Ui = @{
     UwpNone                     = '未找到 UWP settings.dat 或 Helium User.dat 配置单元。'
     UwpInUse                    = 'UWP 配置单元因文件正在使用而跳过：{0}'
     UwpDetail                   = 'UWP 配置单元错误：{0}'
-    UwpStopped                  = '因为有配置单元未能卸载，已停止继续加载 UWP 配置单元：{0}'
     WtSummary                   = 'Windows Terminal 文件已更新：{0}。未改动：{1}。'
     WtNone                      = '未找到 Windows Terminal 正式版或预览版的 LocalState 文件。'
     WtUnsafe                    = '已跳过无法安全编辑的 Windows Terminal 文件：{0}（{1}）'
@@ -860,6 +859,37 @@ function Export-RegistryKeyBackups {
     }
 }
 
+function Open-WinlogonKeyForWrite {
+    $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+        [Microsoft.Win32.RegistryHive]::LocalMachine,
+        [Microsoft.Win32.RegistryView]::Registry64)
+    try {
+        $key = $hive.OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon', $true)
+        if ($null -eq $key) {
+            $hive.Close()
+            throw 'Winlogon key was not found or is not writable.'
+        }
+        return [pscustomobject]@{ Hive = $hive; Key = $key }
+    }
+    catch {
+        $hive.Close()
+        throw
+    }
+}
+
+function Close-WinlogonKey {
+    param($Handle)
+    if ($null -eq $Handle) {
+        return
+    }
+    if ($null -ne $Handle.Key) {
+        $Handle.Key.Close()
+    }
+    if ($null -ne $Handle.Hive) {
+        $Handle.Hive.Close()
+    }
+}
+
 function Suspend-ExplorerAutoRestart {
     $result = [ordered]@{
         Ok       = $false
@@ -869,14 +899,10 @@ function Suspend-ExplorerAutoRestart {
         Kind     = $null
         Error    = $null
     }
-    $base = $null
+    $handle = $null
     try {
-        $base = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
-            'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon',
-            $true)
-        if ($null -eq $base) {
-            throw 'Winlogon key was not found or is not writable.'
-        }
+        $handle = Open-WinlogonKeyForWrite
+        $base = $handle.Key
         $had = $false
         foreach ($name in @($base.GetValueNames())) {
             if ($name -eq 'AutoRestartShell') {
@@ -900,23 +926,17 @@ function Suspend-ExplorerAutoRestart {
         }
     }
     finally {
-        if ($null -ne $base) {
-            $base.Close()
-        }
+        Close-WinlogonKey -Handle $handle
     }
     return [pscustomobject]$result
 }
 
 function Resume-ExplorerAutoRestart {
     param($State)
-    $base = $null
+    $handle = $null
     try {
-        $base = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
-            'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon',
-            $true)
-        if ($null -eq $base) {
-            throw 'Winlogon key was not found or is not writable.'
-        }
+        $handle = Open-WinlogonKeyForWrite
+        $base = $handle.Key
         if (-not $State.HadValue) {
             $base.DeleteValue('AutoRestartShell', $false)
         }
@@ -933,9 +953,7 @@ function Resume-ExplorerAutoRestart {
         return [pscustomobject]@{ Ok = $false; Error = $_.Exception.Message }
     }
     finally {
-        if ($null -ne $base) {
-            $base.Close()
-        }
+        Close-WinlogonKey -Handle $handle
     }
 }
 
@@ -1205,6 +1223,11 @@ function Get-HeliumDeletionPlan {
     }
 }
 
+function Test-RegAccessUnavailable {
+    param([AllowEmptyString()][string]$Text)
+    return [bool]($Text -match '(?i)access is denied|拒绝访问|being used by another process|used by another process|sharing violation|另一个进程|正由另一')
+}
+
 function Invoke-LoadedHiveAction {
     param(
         [Parameter(Mandatory = $true)][string]$HiveFile,
@@ -1214,7 +1237,7 @@ function Invoke-LoadedHiveAction {
     $loaded = $false
     $load = Invoke-RegCommand -Arguments @('load', "HKU\$hiveName", "$HiveFile")
     if ($load.ExitCode -ne 0) {
-        $inUse = [string]$load.Output -match '(?i)being used by another process|used by another process|sharing violation|另一个进程|正由另一'
+        $inUse = Test-RegAccessUnavailable -Text ([string]$load.Output)
         return [pscustomobject]@{
             Loaded   = $false
             Cleaned  = $false
@@ -1267,12 +1290,16 @@ function Invoke-LoadedHiveAction {
             $errorText = $errorText + ' | ' + $actionError
         }
     }
+    $unavailable = $false
+    if (-not $actionOk) {
+        $unavailable = Test-RegAccessUnavailable -Text ([string]$actionError)
+    }
     return [pscustomobject]@{
         Loaded   = $true
         Cleaned  = $cleaned
         Unloaded = [bool]$outcome.Unloaded
-        InUse    = $false
-        Failed   = ((-not $actionOk) -or (-not $outcome.Unloaded))
+        InUse    = [bool]$unavailable
+        Failed   = (((-not $actionOk) -and (-not $unavailable)) -or (-not $outcome.Unloaded))
         Error    = $errorText
         HiveName = $hiveName
     }
@@ -1288,14 +1315,11 @@ function Clear-UwpWindowHives {
         Failed       = 0
         InUseNotes   = (New-Object System.Collections.Generic.List[string])
         FailureNotes = (New-Object System.Collections.Generic.List[string])
-        StoppedNotes = (New-Object System.Collections.Generic.List[string])
     }
     $root = Join-Path $env:LocalAppData 'Packages'
     if ([string]::IsNullOrEmpty([string]$env:LocalAppData) -or -not (Test-Path -LiteralPath $root)) {
         return [pscustomobject]$summary
     }
-    $blocked = $false
-    $blockedReason = ''
     $packages = @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue)
     foreach ($pkg in $packages) {
         $settings = Join-Path (Join-Path $pkg.FullName 'Settings') 'settings.dat'
@@ -1311,12 +1335,6 @@ function Clear-UwpWindowHives {
             continue
         }
         $summary.Attempted = $summary.Attempted + 1
-        if ($blocked) {
-            $summary.Failed = $summary.Failed + 1
-            $summary.Skipped = $summary.Skipped + 1
-            [void]$summary.StoppedNotes.Add($pkg.FullName + ' (' + $blockedReason + ')')
-            continue
-        }
         $anyLoaded = $false
         $anyCleaned = $false
         $anyInUse = $false
@@ -1388,11 +1406,6 @@ function Clear-UwpWindowHives {
             elseif ($hiveResult.Failed) {
                 $anyFailed = $true
                 [void]$summary.FailureNotes.Add($file.Path + ': ' + $hiveResult.Error)
-                if (-not $hiveResult.Unloaded) {
-                    $blocked = $true
-                    $blockedReason = 'HKU\' + $hiveResult.HiveName
-                    break
-                }
             }
         }
         if ($anyLoaded) { $summary.Loaded = $summary.Loaded + 1 }
@@ -1477,14 +1490,25 @@ function Clear-WindowsTerminalWindowState {
 }
 
 function Clear-ChromiumWindowPlacement {
-    $dirs = @(
-        (Join-Path $env:LocalAppData 'Microsoft\Edge\User Data'),
-        (Join-Path $env:LocalAppData 'Google\Chrome\User Data'),
-        (Join-Path $env:LocalAppData 'BraveSoftware\Brave-Browser\User Data'),
-        (Join-Path $env:LocalAppData 'Vivaldi\User Data'),
-        (Join-Path $env:AppData 'Opera Software\Opera Stable'),
-        (Join-Path $env:AppData 'Opera Software\Opera GX Stable')
-    )
+    $dirs = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrEmpty([string]$env:LocalAppData)) {
+        foreach ($relative in @(
+                'Microsoft\Edge\User Data',
+                'Google\Chrome\User Data',
+                'BraveSoftware\Brave-Browser\User Data',
+                'Vivaldi\User Data'
+            )) {
+            [void]$dirs.Add((Join-Path $env:LocalAppData $relative))
+        }
+    }
+    if (-not [string]::IsNullOrEmpty([string]$env:AppData)) {
+        foreach ($relative in @(
+                'Opera Software\Opera Stable',
+                'Opera Software\Opera GX Stable'
+            )) {
+            [void]$dirs.Add((Join-Path $env:AppData $relative))
+        }
+    }
     $rules = @(
         @{ Name = 'window_placement'; ParentPath = @('browser') },
         @{ Name = 'window_placement_popup'; ParentPath = @('browser') },
@@ -1504,13 +1528,13 @@ function Clear-ChromiumWindowPlacement {
 }
 
 function Clear-VsCodeWindowState {
-    $path = Join-Path $env:AppData 'Code\User\globalStorage\storage.json'
     $rules = @(
         @{ Name = 'windowsState'; ParentPath = @() }
     )
     if ([string]::IsNullOrEmpty([string]$env:AppData)) {
         return @()
     }
+    $path = Join-Path $env:AppData 'Code\User\globalStorage\storage.json'
     return @(Edit-JsoncPropertiesFile -FilePath $path -Rules $rules)
 }
 
@@ -1546,8 +1570,11 @@ function Clear-ElectronWindowStateFiles {
 }
 
 function Clear-QBittorrentGeometry {
+    if ([string]::IsNullOrEmpty([string]$env:AppData)) {
+        return [pscustomobject]@{ Status = 'Missing'; Error = $null }
+    }
     $path = Join-Path $env:AppData 'qBittorrent\qBittorrent.ini'
-    if ([string]::IsNullOrEmpty([string]$env:AppData) -or -not (Test-Path -LiteralPath $path)) {
+    if (-not (Test-Path -LiteralPath $path)) {
         return [pscustomobject]@{ Status = 'Missing'; Error = $null }
     }
     try {
@@ -1556,7 +1583,8 @@ function Clear-QBittorrentGeometry {
         if ($filtered.Count -eq $lines.Count) {
             return [pscustomobject]@{ Status = 'Unchanged'; Error = $null }
         }
-        Save-Utf8NoBomWithBackup -FilePath $path -Content ($filtered -join "`r`n")
+        $content = if ($filtered.Count -eq 0) { '' } else { ($filtered -join "`r`n") + "`r`n" }
+        Save-Utf8NoBomWithBackup -FilePath $path -Content $content
         return [pscustomobject]@{ Status = 'Updated'; Error = $null }
     }
     catch {
@@ -1716,9 +1744,6 @@ try {
         }
         foreach ($note in @($uwp.FailureNotes)) {
             Add-WorkItem -List $work -Status 'Failed' -Code 'UwpDetail' -Subject ([string]$note)
-        }
-        foreach ($note in @($uwp.StoppedNotes)) {
-            Add-WorkItem -List $work -Status 'Failed' -Code 'UwpStopped' -Subject ([string]$note)
         }
     }
     catch {
