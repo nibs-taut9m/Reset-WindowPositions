@@ -59,7 +59,7 @@ $Ui = @{
     StatusFailed                = 'failed'
     Summary                     = 'Summary: succeeded {s}, skipped {k}, failed {f}.'
     FinishedFailures            = 'Finished with failures. Review the summary above. If Explorer was stopped, shell restore was still attempted.'
-    FinishedSkips               = 'Finished with one or more skipped steps and no failures. Review the summary above before assuming every cache was reset.'
+    FinishedSkips               = 'Finished with one or more skipped steps and no failures. Review the summary above before assuming every cache was reset. Signing out or rebooting is still recommended to clear the Desktop Window Manager cache.'
     FinishedOk                  = 'Finished. Requested cleanup completed with no skipped steps and no failures. Signing out or rebooting is still recommended to clear the Desktop Window Manager cache.'
     AutoRestartDisabled         = 'Winlogon AutoRestartShell was set to 0 for the duration of cleanup.'
     AutoRestartDisableFailed    = 'Could not disable Winlogon AutoRestartShell: {0}'
@@ -227,15 +227,15 @@ function Read-JsoncString {
                 throw "Unterminated escape at index $($State.i)"
             }
             $escape = $State.text[$State.i]
-            if ($escape -eq '"') { [void]$sb.Append('"') }
-            elseif ($escape -eq '\') { [void]$sb.Append('\') }
-            elseif ($escape -eq '/') { [void]$sb.Append('/') }
-            elseif ($escape -eq 'b') { [void]$sb.Append([char]8) }
-            elseif ($escape -eq 'f') { [void]$sb.Append([char]12) }
-            elseif ($escape -eq 'n') { [void]$sb.Append([char]10) }
-            elseif ($escape -eq 'r') { [void]$sb.Append([char]13) }
-            elseif ($escape -eq 't') { [void]$sb.Append([char]9) }
-            elseif ($escape -eq 'u') {
+            if ($escape -ceq '"') { [void]$sb.Append('"') }
+            elseif ($escape -ceq '\') { [void]$sb.Append('\') }
+            elseif ($escape -ceq '/') { [void]$sb.Append('/') }
+            elseif ($escape -ceq 'b') { [void]$sb.Append([char]8) }
+            elseif ($escape -ceq 'f') { [void]$sb.Append([char]12) }
+            elseif ($escape -ceq 'n') { [void]$sb.Append([char]10) }
+            elseif ($escape -ceq 'r') { [void]$sb.Append([char]13) }
+            elseif ($escape -ceq 't') { [void]$sb.Append([char]9) }
+            elseif ($escape -ceq 'u') {
                 if (($State.i + 4) -ge $State.n) {
                     throw "Bad unicode escape at index $($State.i)"
                 }
@@ -264,7 +264,7 @@ function Read-JsoncString {
 function Read-JsoncLiteral {
     param($State, [string]$Word)
     for ($index = 0; $index -lt $Word.Length; $index++) {
-        if ($State.i -ge $State.n -or $State.text[$State.i] -ne $Word[$index]) {
+        if ($State.i -ge $State.n -or $State.text[$State.i] -cne $Word[$index]) {
             throw "Invalid literal at index $($State.i)"
         }
         $State.i = $State.i + 1
@@ -374,15 +374,15 @@ function Read-JsoncValue {
         [void](Read-JsoncString -State $State)
         return
     }
-    if ($c -eq 't') {
+    if ($c -ceq 't') {
         Read-JsoncLiteral -State $State -Word 'true'
         return
     }
-    if ($c -eq 'f') {
+    if ($c -ceq 'f') {
         Read-JsoncLiteral -State $State -Word 'false'
         return
     }
-    if ($c -eq 'n') {
+    if ($c -ceq 'n') {
         Read-JsoncLiteral -State $State -Word 'null'
         return
     }
@@ -628,6 +628,575 @@ function Get-JsoncRuleList {
     return ,$normalized
 }
 
+function Initialize-JsoncEditorType {
+    if ($null -ne ('ResetWindowPositions.JsoncEditor' -as [type])) {
+        return $true
+    }
+    $source = @'
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace ResetWindowPositions
+{
+    public sealed class JsoncRule
+    {
+        public string Name;
+        public string[] ParentPath;
+    }
+
+    public sealed class JsoncEditResult
+    {
+        public bool Ok;
+        public bool Changed;
+        public string Text;
+        public string Error;
+    }
+
+    public static class JsoncEditor
+    {
+        private const int MaxDepth = 512;
+
+        private sealed class State
+        {
+            public string Text;
+            public int Length;
+            public int Index;
+            public JsoncRule[] Rules;
+            public bool HasMatch;
+            public int KeyStart;
+            public int ValueEnd;
+            public int CommaPos;
+        }
+
+        private static bool IsAt(State s, char c)
+        {
+            return s.Index < s.Length && s.Text[s.Index] == c;
+        }
+
+        private static void SkipTrivia(State s)
+        {
+            while (s.Index < s.Length)
+            {
+                char c = s.Text[s.Index];
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\uFEFF')
+                {
+                    s.Index++;
+                    continue;
+                }
+                if (c == '/')
+                {
+                    if (s.Index + 1 >= s.Length)
+                    {
+                        throw new FormatException("Unexpected '/' at index " + s.Index);
+                    }
+                    char next = s.Text[s.Index + 1];
+                    if (next == '/')
+                    {
+                        s.Index += 2;
+                        while (s.Index < s.Length && s.Text[s.Index] != '\n')
+                        {
+                            s.Index++;
+                        }
+                        continue;
+                    }
+                    if (next == '*')
+                    {
+                        s.Index += 2;
+                        bool closed = false;
+                        while (s.Index < s.Length)
+                        {
+                            if (s.Text[s.Index] == '*' && s.Index + 1 < s.Length && s.Text[s.Index + 1] == '/')
+                            {
+                                s.Index += 2;
+                                closed = true;
+                                break;
+                            }
+                            s.Index++;
+                        }
+                        if (!closed)
+                        {
+                            throw new FormatException("Unterminated block comment at index " + s.Index);
+                        }
+                        continue;
+                    }
+                    throw new FormatException("Unexpected '/' at index " + s.Index);
+                }
+                break;
+            }
+        }
+
+        private static bool IsHexDigit(char c)
+        {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        }
+
+        private static int HexValue(char c)
+        {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+            return 10 + (c - 'A');
+        }
+
+        private static string ReadString(State s, bool capture)
+        {
+            if (!IsAt(s, '"'))
+            {
+                throw new FormatException("Expected a string at index " + s.Index);
+            }
+            s.Index++;
+            int start = s.Index;
+            StringBuilder sb = null;
+            while (s.Index < s.Length)
+            {
+                char c = s.Text[s.Index];
+                if (c == '"')
+                {
+                    int end = s.Index;
+                    s.Index++;
+                    if (!capture)
+                    {
+                        return null;
+                    }
+                    if (sb != null)
+                    {
+                        return sb.ToString();
+                    }
+                    return s.Text.Substring(start, end - start);
+                }
+                if (c == '\\')
+                {
+                    if (capture && sb == null)
+                    {
+                        sb = new StringBuilder(s.Index - start + 16);
+                        if (s.Index > start)
+                        {
+                            sb.Append(s.Text, start, s.Index - start);
+                        }
+                    }
+                    s.Index++;
+                    if (s.Index >= s.Length)
+                    {
+                        throw new FormatException("Unterminated escape at index " + s.Index);
+                    }
+                    char esc = s.Text[s.Index];
+                    if (esc == '"') { if (sb != null) sb.Append('"'); }
+                    else if (esc == '\\') { if (sb != null) sb.Append('\\'); }
+                    else if (esc == '/') { if (sb != null) sb.Append('/'); }
+                    else if (esc == 'b') { if (sb != null) sb.Append('\b'); }
+                    else if (esc == 'f') { if (sb != null) sb.Append('\f'); }
+                    else if (esc == 'n') { if (sb != null) sb.Append('\n'); }
+                    else if (esc == 'r') { if (sb != null) sb.Append('\r'); }
+                    else if (esc == 't') { if (sb != null) sb.Append('\t'); }
+                    else if (esc == 'u')
+                    {
+                        if (s.Index + 4 >= s.Length)
+                        {
+                            throw new FormatException("Bad unicode escape at index " + s.Index);
+                        }
+                        char h1 = s.Text[s.Index + 1];
+                        char h2 = s.Text[s.Index + 2];
+                        char h3 = s.Text[s.Index + 3];
+                        char h4 = s.Text[s.Index + 4];
+                        if (!IsHexDigit(h1) || !IsHexDigit(h2) || !IsHexDigit(h3) || !IsHexDigit(h4))
+                        {
+                            throw new FormatException("Bad unicode escape at index " + s.Index);
+                        }
+                        if (sb != null)
+                        {
+                            int code = (HexValue(h1) << 12) | (HexValue(h2) << 8) | (HexValue(h3) << 4) | HexValue(h4);
+                            sb.Append((char)code);
+                        }
+                        s.Index += 4;
+                    }
+                    else
+                    {
+                        throw new FormatException("Bad escape at index " + s.Index);
+                    }
+                    s.Index++;
+                    continue;
+                }
+                if ((int)c < 32)
+                {
+                    throw new FormatException("Unescaped control character at index " + s.Index);
+                }
+                if (sb != null)
+                {
+                    sb.Append(c);
+                }
+                s.Index++;
+            }
+            throw new FormatException("Unterminated string at index " + s.Index);
+        }
+
+        private static void ReadLiteral(State s, string word)
+        {
+            for (int k = 0; k < word.Length; k++)
+            {
+                if (s.Index >= s.Length || s.Text[s.Index] != word[k])
+                {
+                    throw new FormatException("Invalid literal at index " + s.Index);
+                }
+                s.Index++;
+            }
+        }
+
+        private static void ReadNumber(State s)
+        {
+            if (s.Index >= s.Length)
+            {
+                throw new FormatException("Unexpected end of JSON at index " + s.Index);
+            }
+            if (s.Text[s.Index] == '-')
+            {
+                s.Index++;
+            }
+            if (s.Index >= s.Length || s.Text[s.Index] < '0' || s.Text[s.Index] > '9')
+            {
+                throw new FormatException("Invalid number at index " + s.Index);
+            }
+            if (s.Text[s.Index] == '0')
+            {
+                s.Index++;
+            }
+            else
+            {
+                while (s.Index < s.Length && s.Text[s.Index] >= '0' && s.Text[s.Index] <= '9')
+                {
+                    s.Index++;
+                }
+            }
+            if (s.Index < s.Length && s.Text[s.Index] == '.')
+            {
+                s.Index++;
+                int digits = 0;
+                while (s.Index < s.Length && s.Text[s.Index] >= '0' && s.Text[s.Index] <= '9')
+                {
+                    s.Index++;
+                    digits++;
+                }
+                if (digits == 0)
+                {
+                    throw new FormatException("Invalid number at index " + s.Index);
+                }
+            }
+            if (s.Index < s.Length && (s.Text[s.Index] == 'e' || s.Text[s.Index] == 'E'))
+            {
+                s.Index++;
+                if (s.Index < s.Length && (s.Text[s.Index] == '+' || s.Text[s.Index] == '-'))
+                {
+                    s.Index++;
+                }
+                int digits = 0;
+                while (s.Index < s.Length && s.Text[s.Index] >= '0' && s.Text[s.Index] <= '9')
+                {
+                    s.Index++;
+                    digits++;
+                }
+                if (digits == 0)
+                {
+                    throw new FormatException("Invalid number at index " + s.Index);
+                }
+            }
+        }
+
+        private static bool PathMatches(string[] rulePath, List<string> currentPath)
+        {
+            int leftCount = rulePath == null ? 0 : rulePath.Length;
+            int rightCount = currentPath == null ? 0 : currentPath.Count;
+            if (leftCount != rightCount)
+            {
+                return false;
+            }
+            for (int k = 0; k < leftCount; k++)
+            {
+                if (!string.Equals(rulePath[k], currentPath[k], StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static void ReadValue(State s, List<string> path, int depth)
+        {
+            if (depth > MaxDepth)
+            {
+                throw new FormatException("JSON nesting depth exceeded at index " + s.Index);
+            }
+            SkipTrivia(s);
+            if (s.Index >= s.Length)
+            {
+                throw new FormatException("Unexpected end of JSON at index " + s.Index);
+            }
+            char c = s.Text[s.Index];
+            if (c == '{') { ReadObject(s, path, depth + 1); return; }
+            if (c == '[') { ReadArray(s, path, depth + 1); return; }
+            if (c == '"') { ReadString(s, false); return; }
+            if (c == 't') { ReadLiteral(s, "true"); return; }
+            if (c == 'f') { ReadLiteral(s, "false"); return; }
+            if (c == 'n') { ReadLiteral(s, "null"); return; }
+            if (c == '-' || (c >= '0' && c <= '9')) { ReadNumber(s); return; }
+            throw new FormatException("Unexpected character at index " + s.Index);
+        }
+
+        private static void ReadArray(State s, List<string> path, int depth)
+        {
+            if (!IsAt(s, '['))
+            {
+                throw new FormatException("Expected '[' at index " + s.Index);
+            }
+            s.Index++;
+            SkipTrivia(s);
+            if (IsAt(s, ']'))
+            {
+                s.Index++;
+                return;
+            }
+            while (true)
+            {
+                ReadValue(s, path, depth);
+                SkipTrivia(s);
+                if (IsAt(s, ','))
+                {
+                    s.Index++;
+                    SkipTrivia(s);
+                    if (IsAt(s, ']'))
+                    {
+                        s.Index++;
+                        return;
+                    }
+                    continue;
+                }
+                if (IsAt(s, ']'))
+                {
+                    s.Index++;
+                    return;
+                }
+                throw new FormatException("Expected ',' or ']' at index " + s.Index);
+            }
+        }
+
+        private static void ReadObject(State s, List<string> path, int depth)
+        {
+            if (!IsAt(s, '{'))
+            {
+                throw new FormatException("Expected '{' at index " + s.Index);
+            }
+            s.Index++;
+            SkipTrivia(s);
+            if (IsAt(s, '}'))
+            {
+                s.Index++;
+                return;
+            }
+            int pendingComma = -1;
+            while (true)
+            {
+                SkipTrivia(s);
+                if (!IsAt(s, '"'))
+                {
+                    throw new FormatException("Expected a property name at index " + s.Index);
+                }
+                int keyStart = s.Index;
+                string key = ReadString(s, true);
+                SkipTrivia(s);
+                if (!IsAt(s, ':'))
+                {
+                    throw new FormatException("Expected ':' at index " + s.Index);
+                }
+                s.Index++;
+                path.Add(key);
+                ReadValue(s, path, depth);
+                path.RemoveAt(path.Count - 1);
+                int valueEnd = s.Index;
+                SkipTrivia(s);
+                int trailingComma = -1;
+                if (IsAt(s, ','))
+                {
+                    trailingComma = s.Index;
+                    s.Index++;
+                }
+                SkipTrivia(s);
+                bool atEnd = s.Index >= s.Length || IsAt(s, '}');
+                if (!s.HasMatch)
+                {
+                    bool matched = false;
+                    for (int r = 0; r < s.Rules.Length; r++)
+                    {
+                        JsoncRule rule = s.Rules[r];
+                        if (!string.Equals(rule.Name, key, StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+                        if (PathMatches(rule.ParentPath, path))
+                        {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (matched)
+                    {
+                        int commaPos = -1;
+                        if (trailingComma >= 0 && !atEnd)
+                        {
+                            commaPos = trailingComma;
+                        }
+                        else if (pendingComma >= 0)
+                        {
+                            commaPos = pendingComma;
+                        }
+                        else if (trailingComma >= 0)
+                        {
+                            commaPos = trailingComma;
+                        }
+                        if (commaPos >= keyStart && commaPos < valueEnd)
+                        {
+                            throw new FormatException("Comma selected inside a JSON value at index " + commaPos);
+                        }
+                        s.HasMatch = true;
+                        s.KeyStart = keyStart;
+                        s.ValueEnd = valueEnd;
+                        s.CommaPos = commaPos;
+                    }
+                }
+                if (atEnd)
+                {
+                    if (IsAt(s, '}'))
+                    {
+                        s.Index++;
+                        return;
+                    }
+                    throw new FormatException("Unterminated object at index " + s.Index);
+                }
+                if (trailingComma < 0)
+                {
+                    throw new FormatException("Expected a comma at index " + s.Index);
+                }
+                pendingComma = trailingComma;
+            }
+        }
+
+        private static JsoncEditResult RemoveFirst(string text, JsoncRule[] rules)
+        {
+            State s = new State();
+            s.Text = text;
+            s.Length = text.Length;
+            s.Index = 0;
+            s.Rules = rules;
+            s.HasMatch = false;
+            s.CommaPos = -1;
+            try
+            {
+                SkipTrivia(s);
+                if (s.Index >= s.Length)
+                {
+                    return new JsoncEditResult { Ok = true, Changed = false, Text = text, Error = null };
+                }
+                List<string> root = new List<string>();
+                ReadValue(s, root, 0);
+                SkipTrivia(s);
+                if (s.Index < s.Length)
+                {
+                    throw new FormatException("Trailing content at index " + s.Index);
+                }
+            }
+            catch (Exception ex)
+            {
+                return new JsoncEditResult { Ok = false, Changed = false, Text = text, Error = ex.Message };
+            }
+            if (!s.HasMatch)
+            {
+                return new JsoncEditResult { Ok = true, Changed = false, Text = text, Error = null };
+            }
+            if (s.ValueEnd < s.KeyStart)
+            {
+                return new JsoncEditResult { Ok = false, Changed = false, Text = text, Error = "JSON removal range is invalid." };
+            }
+            int firstStart = s.KeyStart;
+            int firstLen = s.ValueEnd - s.KeyStart;
+            int secondStart = -1;
+            int secondLen = 0;
+            if (s.CommaPos >= 0)
+            {
+                if (s.CommaPos < firstStart)
+                {
+                    secondStart = firstStart;
+                    secondLen = firstLen;
+                    firstStart = s.CommaPos;
+                    firstLen = 1;
+                }
+                else
+                {
+                    secondStart = s.CommaPos;
+                    secondLen = 1;
+                }
+            }
+            if (firstStart < 0 || firstStart + firstLen > text.Length || (secondStart >= 0 && secondStart + secondLen > text.Length))
+            {
+                return new JsoncEditResult { Ok = false, Changed = false, Text = text, Error = "JSON removal range is outside the file." };
+            }
+            StringBuilder sb = new StringBuilder(text.Length - firstLen - secondLen);
+            int cursor = 0;
+            if (firstStart > cursor)
+            {
+                sb.Append(text, cursor, firstStart - cursor);
+            }
+            cursor = firstStart + firstLen;
+            if (secondStart >= 0)
+            {
+                if (secondStart > cursor)
+                {
+                    sb.Append(text, cursor, secondStart - cursor);
+                }
+                if (secondStart + secondLen > cursor)
+                {
+                    cursor = secondStart + secondLen;
+                }
+            }
+            if (cursor < text.Length)
+            {
+                sb.Append(text, cursor, text.Length - cursor);
+            }
+            return new JsoncEditResult { Ok = true, Changed = true, Text = sb.ToString(), Error = null };
+        }
+
+        public static JsoncEditResult RemoveProperties(string text, JsoncRule[] rules)
+        {
+            string current = text;
+            bool changed = false;
+            for (int guard = 0; guard < 10000; guard++)
+            {
+                JsoncEditResult step = RemoveFirst(current, rules);
+                if (!step.Ok)
+                {
+                    return new JsoncEditResult { Ok = false, Changed = false, Text = text, Error = step.Error };
+                }
+                if (!step.Changed)
+                {
+                    return new JsoncEditResult { Ok = true, Changed = changed, Text = current, Error = null };
+                }
+                if (string.Equals(step.Text, current, StringComparison.Ordinal))
+                {
+                    return new JsoncEditResult { Ok = false, Changed = false, Text = text, Error = "JSON edit made no progress." };
+                }
+                current = step.Text;
+                changed = true;
+            }
+            return new JsoncEditResult { Ok = false, Changed = false, Text = text, Error = "Too many JSON properties to remove." };
+        }
+    }
+}
+'@
+    try {
+        Add-Type -TypeDefinition $source -Language CSharp -ErrorAction Stop
+        return ($null -ne ('ResetWindowPositions.JsoncEditor' -as [type]))
+    }
+    catch {
+        return $false
+    }
+}
+
 function Remove-JsoncProperties {
     <#
         Removes object properties from JSON or JSONC text.
@@ -643,6 +1212,22 @@ function Remove-JsoncProperties {
         $Rules
     )
     $normalized = Get-JsoncRuleList -Rules $Rules
+    if (Initialize-JsoncEditorType) {
+        $typedRules = New-Object 'ResetWindowPositions.JsoncRule[]' $normalized.Count
+        for ($index = 0; $index -lt $normalized.Count; $index++) {
+            $ruleObj = New-Object ResetWindowPositions.JsoncRule
+            $ruleObj.Name = [string]$normalized[$index].Name
+            $ruleObj.ParentPath = $normalized[$index].ParentPath.ToArray()
+            $typedRules[$index] = $ruleObj
+        }
+        $nativeResult = [ResetWindowPositions.JsoncEditor]::RemoveProperties($Text, $typedRules)
+        return [pscustomobject]@{
+            Ok      = [bool]$nativeResult.Ok
+            Changed = [bool]$nativeResult.Changed
+            Text    = [string]$nativeResult.Text
+            Error   = $nativeResult.Error
+        }
+    }
     $current = $Text
     $changed = $false
     for ($guard = 0; $guard -lt 10000; $guard++) {
@@ -653,7 +1238,7 @@ function Remove-JsoncProperties {
         if (-not $step.Changed) {
             return [pscustomobject]@{ Ok = $true; Changed = $changed; Text = $current; Error = $null }
         }
-        if ($step.Text -eq $current) {
+        if ($step.Text -ceq $current) {
             return [pscustomobject]@{ Ok = $false; Changed = $false; Text = $Text; Error = 'JSON edit made no progress.' }
         }
         $current = [string]$step.Text
@@ -739,6 +1324,8 @@ function Invoke-RegCommand {
     <#
         Each argument is a separate process argument. The runtime quotes arguments that
         contain spaces, so registry paths and hive files are not concatenated by hand.
+        The exit code is saved immediately after the native call, before any pipeline.
+        Windows PowerShell 5.1 can lose $LASTEXITCODE after piping a native command.
     #>
     param([Parameter(Mandatory = $true)][string[]]$Arguments)
     $exe = 'reg.exe'
@@ -751,10 +1338,20 @@ function Invoke-RegCommand {
     $previous = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $output = & $exe @Arguments 2>&1 | ForEach-Object { $_.ToString() }
+        $output = & $exe @Arguments 2>&1
+        $exitCode = $LASTEXITCODE
+        if ($null -eq $exitCode) {
+            $exitCode = -1
+        }
+        $lines = New-Object System.Collections.Generic.List[string]
+        foreach ($item in @($output)) {
+            if ($null -ne $item) {
+                [void]$lines.Add($item.ToString())
+            }
+        }
         return [pscustomobject]@{
-            ExitCode = $LASTEXITCODE
-            Output   = ($output -join "`n")
+            ExitCode = [int]$exitCode
+            Output   = ($lines.ToArray() -join "`n")
         }
     }
     finally {
@@ -803,7 +1400,7 @@ function ConvertTo-RegExePath {
 function New-TimestampedBackupDirectory {
     param([Parameter(Mandatory = $true)][string]$Root)
     if (-not (Test-Path -LiteralPath $Root)) {
-        New-Item -ItemType Directory -Path $Root -Force | Out-Null
+        New-Item -ItemType Directory -Path $Root -Force -ErrorAction Stop | Out-Null
     }
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
     $dir = Join-Path $Root $stamp
@@ -812,7 +1409,7 @@ function New-TimestampedBackupDirectory {
         $suffix = $suffix + 1
         $dir = Join-Path $Root ('{0}-{1:d2}' -f $stamp, $suffix)
     }
-    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null
     return $dir
 }
 
@@ -822,7 +1419,7 @@ function Export-RegistryKeyBackups {
         [Parameter(Mandatory = $true)][string]$BackupDirectory
     )
     if (-not (Test-Path -LiteralPath $BackupDirectory)) {
-        New-Item -ItemType Directory -Path $BackupDirectory -Force | Out-Null
+        New-Item -ItemType Directory -Path $BackupDirectory -Force -ErrorAction Stop | Out-Null
     }
     $exported = New-Object System.Collections.Generic.List[string]
     $missing = New-Object System.Collections.Generic.List[string]
@@ -958,25 +1555,34 @@ function Resume-ExplorerAutoRestart {
     }
 }
 
+function Get-SessionProcesses {
+    param([Parameter(Mandatory = $true)][string]$Name)
+    $sessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+    return @(Get-Process -Name $Name -ErrorAction SilentlyContinue | Where-Object { $null -ne $_ -and $_.SessionId -eq $sessionId })
+}
+
 function Test-ProcessRunning {
     param([Parameter(Mandatory = $true)][string]$Name)
-    $found = Get-Process -Name $Name -ErrorAction SilentlyContinue | Where-Object { $null -ne $_ }
-    return ($null -ne $found)
+    return ((Get-SessionProcesses -Name $Name).Count -gt 0)
 }
 
 function Stop-ExplorerUntilGone {
     param([int]$MaxAttempts = 10)
     for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
-        if (-not (Test-ProcessRunning -Name 'explorer')) {
+        $procs = @(Get-SessionProcesses -Name 'explorer')
+        if ($procs.Count -eq 0) {
             Start-Sleep -Milliseconds 400
             if (-not (Test-ProcessRunning -Name 'explorer')) {
                 return $true
             }
+            $procs = @(Get-SessionProcesses -Name 'explorer')
         }
         $previous = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            & taskkill.exe /F /IM 'explorer.exe' 2>$null | Out-Null
+            foreach ($proc in $procs) {
+                & taskkill.exe /F /PID $proc.Id 2>$null | Out-Null
+            }
         }
         catch {
         }
@@ -1008,20 +1614,20 @@ function Stop-ImageNames {
         if ([string]::IsNullOrEmpty([string]$name)) {
             continue
         }
-        Stop-Process -Name $name -Force -ErrorAction SilentlyContinue
-        $image = $name
-        if ($image -notlike '*.exe') {
-            $image = $name + '.exe'
-        }
-        $previous = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try {
-            & taskkill.exe /F /IM $image 2>$null | Out-Null
-        }
-        catch {
-        }
-        finally {
-            $ErrorActionPreference = $previous
+        $procName = $name -replace '\.exe$', ''
+        $procs = @(Get-SessionProcesses -Name $procName)
+        foreach ($proc in $procs) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            $previous = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                & taskkill.exe /F /PID $proc.Id 2>$null | Out-Null
+            }
+            catch {
+            }
+            finally {
+                $ErrorActionPreference = $previous
+            }
         }
     }
     Start-Sleep -Milliseconds 300
@@ -1050,7 +1656,6 @@ function Clear-ExplorerWindowRegistry {
         'HKCU:\Software\Microsoft\Windows\Shell\Bags'
     )
     $deleteKeys = @(
-        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Streams\Defaults',
         'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Streams',
         'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StreamMRU',
         'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\WindowPosition',
@@ -1060,9 +1665,7 @@ function Clear-ExplorerWindowRegistry {
         'HKCU:\Software\Microsoft\Windows\Shell\Bags'
     )
     $propertyEdits = @(
-        @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Names = @('TaskbarRestoredPlacement', 'WindowPlacement', 'FolderViewOptions') },
-        @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Streams\Desktop'; Names = @('TaskbarWinXp') },
-        @{ Path = 'HKCU:\Software\Microsoft\Windows\Shell\Bags\1\Desktop'; Names = @('FFlags') }
+        @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Names = @('TaskbarRestoredPlacement', 'WindowPlacement', 'FolderViewOptions') }
     )
     $export = Export-RegistryKeyBackups -Keys $exportKeys -BackupDirectory $BackupDirectory
     if ($export.Failed.Count -gt 0) {
@@ -1145,7 +1748,13 @@ function Clear-DisplayTopology {
         if (-not (Test-Path -LiteralPath $parent)) {
             continue
         }
-        $children = @(Get-ChildItem -LiteralPath $parent -ErrorAction SilentlyContinue)
+        try {
+            $children = @(Get-ChildItem -LiteralPath $parent -ErrorAction Stop)
+        }
+        catch {
+            [void]$errors.Add($parent + ': ' + $_.Exception.Message)
+            continue
+        }
         foreach ($child in $children) {
             try {
                 Remove-Item -LiteralPath $child.PSPath -Recurse -Force -ErrorAction Stop
@@ -1190,14 +1799,14 @@ function Get-HeliumDeletionPlan {
         if ([string]::IsNullOrEmpty($currentKey)) {
             continue
         }
-        if ($line -match '^\s+(\S+)\s+REG_[A-Za-z0-9_]+') {
-            $valueName = [string]$Matches[1]
+        if ($line -match '^\s+(.+?)\s{2,}REG_[A-Za-z0-9_]+') {
+            $valueName = ([string]$Matches[1]).Trim()
             if ($valueName -notlike 'iWindowPos*') {
                 continue
             }
             $covered = $false
             foreach ($key in $keys) {
-                if ($currentKey -eq $key -or $currentKey.StartsWith($key + '\')) {
+                if ($currentKey -ieq $key -or $currentKey.StartsWith($key + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
                     $covered = $true
                     break
                 }
@@ -1224,9 +1833,27 @@ function Get-HeliumDeletionPlan {
     }
 }
 
+function Test-RegQueryContainsSubkey {
+    param(
+        [AllowEmptyString()][string]$QueryOutput,
+        [Parameter(Mandatory = $true)][string]$HiveName,
+        [Parameter(Mandatory = $true)][string]$RelativePath
+    )
+    $rel = $RelativePath.Trim('\')
+    $targetUsers = 'HKEY_USERS\' + $HiveName + '\' + $rel
+    $targetHku = 'HKU\' + $HiveName + '\' + $rel
+    foreach ($rawLine in ($QueryOutput -split "`n")) {
+        $line = $rawLine.TrimEnd("`r").Trim()
+        if ($line -ieq $targetUsers -or $line -ieq $targetHku) {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Test-RegAccessUnavailable {
     param([AllowEmptyString()][string]$Text)
-    return [bool]($Text -match '(?i)access is denied|拒绝访问|being used by another process|used by another process|sharing violation|另一个进程|正由另一')
+    return [bool]($Text -match '(?i)access is denied|拒绝访问|being used by another process|used by another process|sharing violation|另一个进程|正由另一|另一個程序')
 }
 
 function Invoke-LoadedHiveAction {
@@ -1238,7 +1865,7 @@ function Invoke-LoadedHiveAction {
     $loaded = $false
     $load = Invoke-RegCommand -Arguments @('load', "HKU\$hiveName", "$HiveFile")
     if ($load.ExitCode -ne 0) {
-        $inUse = Test-RegAccessUnavailable -Text ([string]$load.Output)
+        $inUse = (Test-FileInUse -Path $HiveFile) -or (Test-RegAccessUnavailable -Text ([string]$load.Output))
         return [pscustomobject]@{
             Loaded   = $false
             Cleaned  = $false
@@ -1317,8 +1944,11 @@ function Clear-UwpWindowHives {
         InUseNotes   = (New-Object System.Collections.Generic.List[string])
         FailureNotes = (New-Object System.Collections.Generic.List[string])
     }
+    if ([string]::IsNullOrEmpty([string]$env:LocalAppData)) {
+        return [pscustomobject]$summary
+    }
     $root = Join-Path $env:LocalAppData 'Packages'
-    if ([string]::IsNullOrEmpty([string]$env:LocalAppData) -or -not (Test-Path -LiteralPath $root)) {
+    if (-not (Test-Path -LiteralPath $root)) {
         return [pscustomobject]$summary
     }
     $packages = @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue)
@@ -1349,16 +1979,26 @@ function Clear-UwpWindowHives {
             if ($file.Kind -eq 'settings') {
                 $action = {
                     param($hiveName)
+                    $rootQuery = Invoke-RegCommand -Arguments @('query', ('HKU\' + $hiveName))
+                    if ($rootQuery.ExitCode -ne 0) {
+                        return [pscustomobject]@{ Ok = $false; Cleaned = $false; Error = [string]$rootQuery.Output }
+                    }
+                    if (-not (Test-RegQueryContainsSubkey -QueryOutput $rootQuery.Output -HiveName $hiveName -RelativePath 'LocalState')) {
+                        return [pscustomobject]@{ Ok = $true; Cleaned = $false; Error = $null }
+                    }
+                    $localQuery = Invoke-RegCommand -Arguments @('query', ('HKU\' + $hiveName + '\LocalState'))
+                    if ($localQuery.ExitCode -ne 0) {
+                        return [pscustomobject]@{ Ok = $false; Cleaned = $false; Error = [string]$localQuery.Output }
+                    }
+                    if (-not (Test-RegQueryContainsSubkey -QueryOutput $localQuery.Output -HiveName $hiveName -RelativePath 'LocalState\ApplicationView')) {
+                        return [pscustomobject]@{ Ok = $true; Cleaned = $false; Error = $null }
+                    }
                     $key = 'HKU\' + $hiveName + '\LocalState\ApplicationView'
                     $del = Invoke-RegCommand -Arguments @('delete', $key, '/f')
                     if ($del.ExitCode -eq 0) {
                         return [pscustomobject]@{ Ok = $true; Cleaned = $true; Error = $null }
                     }
-                    $text = [string]$del.Output
-                    if ($text -match '(?i)unable to find|cannot find|找不到|无法找到') {
-                        return [pscustomobject]@{ Ok = $true; Cleaned = $false; Error = $null }
-                    }
-                    return [pscustomobject]@{ Ok = $false; Cleaned = $false; Error = $text }
+                    return [pscustomobject]@{ Ok = $false; Cleaned = $false; Error = [string]$del.Output }
                 }
             }
             else {
@@ -1411,9 +2051,14 @@ function Clear-UwpWindowHives {
         }
         if ($anyLoaded) { $summary.Loaded = $summary.Loaded + 1 }
         if ($anyCleaned) { $summary.Cleaned = $summary.Cleaned + 1 }
-        if ($anyInUse) { $summary.SkippedInUse = $summary.SkippedInUse + 1 }
-        if ($anyFailed) { $summary.Failed = $summary.Failed + 1 }
-        if ($anyInUse -or $anyFailed) { $summary.Skipped = $summary.Skipped + 1 }
+        if ($anyFailed) {
+            $summary.Failed = $summary.Failed + 1
+            $summary.Skipped = $summary.Skipped + 1
+        }
+        elseif ($anyInUse) {
+            $summary.SkippedInUse = $summary.SkippedInUse + 1
+            $summary.Skipped = $summary.Skipped + 1
+        }
     }
     return [pscustomobject]$summary
 }
@@ -1423,7 +2068,14 @@ function Clear-SessionViewCaches {
     $errors = New-Object System.Collections.Generic.List[string]
     $sessionRoot = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\SessionInfo'
     if (Test-Path -LiteralPath $sessionRoot) {
-        foreach ($session in @(Get-ChildItem -LiteralPath $sessionRoot -ErrorAction SilentlyContinue)) {
+        $sessions = @()
+        try {
+            $sessions = @(Get-ChildItem -LiteralPath $sessionRoot -ErrorAction Stop)
+        }
+        catch {
+            [void]$errors.Add($sessionRoot + ': ' + $_.Exception.Message)
+        }
+        foreach ($session in $sessions) {
             $target = $session.PSPath.TrimEnd('\') + '\ApplicationViewManagement'
             if (Test-Path -LiteralPath $target) {
                 try {
@@ -1438,16 +2090,19 @@ function Clear-SessionViewCaches {
     }
     $sysRoot = 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData'
     if (Test-Path -LiteralPath $sysRoot) {
-        $matches = @(Get-ChildItem -LiteralPath $sysRoot -Recurse -ErrorAction SilentlyContinue | Where-Object {
-                $_.PSChildName -match 'PersistedPickerData|PSR'
-            })
-        foreach ($match in $matches) {
+        $matchedKeys = @(Get-ChildItem -LiteralPath $sysRoot -Recurse -ErrorAction SilentlyContinue | Where-Object {
+                $_.PSChildName -match '^(PersistedPickerData|PSR)$'
+            } | Sort-Object { $_.PSPath.Length } -Descending)
+        foreach ($matchedKey in $matchedKeys) {
+            if (-not (Test-Path -LiteralPath $matchedKey.PSPath)) {
+                continue
+            }
             try {
-                Remove-Item -LiteralPath $match.PSPath -Recurse -Force -ErrorAction Stop
+                Remove-Item -LiteralPath $matchedKey.PSPath -Recurse -Force -ErrorAction Stop
                 $removed = $removed + 1
             }
             catch {
-                [void]$errors.Add($match.PSPath + ': ' + $_.Exception.Message)
+                [void]$errors.Add($matchedKey.PSPath + ': ' + $_.Exception.Message)
             }
         }
     }
@@ -1493,22 +2148,14 @@ function Clear-WindowsTerminalWindowState {
 function Clear-ChromiumWindowPlacement {
     $dirs = New-Object System.Collections.Generic.List[string]
     if (-not [string]::IsNullOrEmpty([string]$env:LocalAppData)) {
-        foreach ($relative in @(
-                'Microsoft\Edge\User Data',
-                'Google\Chrome\User Data',
-                'BraveSoftware\Brave-Browser\User Data',
-                'Vivaldi\User Data'
-            )) {
-            [void]$dirs.Add((Join-Path $env:LocalAppData $relative))
-        }
+        [void]$dirs.Add((Join-Path $env:LocalAppData 'Microsoft\Edge\User Data'))
+        [void]$dirs.Add((Join-Path $env:LocalAppData 'Google\Chrome\User Data'))
+        [void]$dirs.Add((Join-Path $env:LocalAppData 'BraveSoftware\Brave-Browser\User Data'))
+        [void]$dirs.Add((Join-Path $env:LocalAppData 'Vivaldi\User Data'))
     }
     if (-not [string]::IsNullOrEmpty([string]$env:AppData)) {
-        foreach ($relative in @(
-                'Opera Software\Opera Stable',
-                'Opera Software\Opera GX Stable'
-            )) {
-            [void]$dirs.Add((Join-Path $env:AppData $relative))
-        }
+        [void]$dirs.Add((Join-Path $env:AppData 'Opera Software\Opera Stable'))
+        [void]$dirs.Add((Join-Path $env:AppData 'Opera Software\Opera GX Stable'))
     }
     $rules = @(
         @{ Name = 'window_placement'; ParentPath = @('browser') },
@@ -1529,13 +2176,13 @@ function Clear-ChromiumWindowPlacement {
 }
 
 function Clear-VsCodeWindowState {
-    $rules = @(
-        @{ Name = 'windowsState'; ParentPath = @() }
-    )
     if ([string]::IsNullOrEmpty([string]$env:AppData)) {
         return @()
     }
     $path = Join-Path $env:AppData 'Code\User\globalStorage\storage.json'
+    $rules = @(
+        @{ Name = 'windowsState'; ParentPath = @() }
+    )
     return @(Edit-JsoncPropertiesFile -FilePath $path -Rules $rules)
 }
 
@@ -1579,7 +2226,7 @@ function Clear-QBittorrentGeometry {
         return [pscustomobject]@{ Status = 'Missing'; Error = $null }
     }
     try {
-        $lines = @(Get-Content -LiteralPath $path -Encoding UTF8)
+        $lines = @([System.IO.File]::ReadAllLines($path, [System.Text.Encoding]::UTF8))
         $filtered = @($lines | Where-Object { $_ -notmatch '^.*Geometry=.*$' })
         if ($filtered.Count -eq $lines.Count) {
             return [pscustomobject]@{ Status = 'Unchanged'; Error = $null }
@@ -1628,15 +2275,6 @@ $cleanThirdParty = (-not $OnlyUWP) -and (-not $SkipThirdParty)
 Write-Host $Ui.BannerStart -ForegroundColor Cyan
 try {
     Write-Host $Ui.StepProcesses -ForegroundColor Yellow
-    if ($manageExplorer) {
-        $autoRestart = Suspend-ExplorerAutoRestart
-        if ($autoRestart.Changed) {
-            Add-WorkItem -List $work -Status 'Succeeded' -Code 'AutoRestartDisabled' -Subject ''
-        }
-        if (-not $autoRestart.Ok) {
-            Add-WorkItem -List $work -Status 'Failed' -Code 'AutoRestartDisableFailed' -Subject ([string]$autoRestart.Error)
-        }
-    }
 
     $insideTerminal = -not [string]::IsNullOrEmpty([string]$env:WT_SESSION)
     $processNames = New-Object System.Collections.Generic.List[string]
@@ -1668,15 +2306,22 @@ try {
 
     $explorerGone = $false
     if ($manageExplorer) {
+        $autoRestart = Suspend-ExplorerAutoRestart
+        if ($autoRestart.Changed) {
+            Add-WorkItem -List $work -Status 'Succeeded' -Code 'AutoRestartDisabled' -Subject ''
+        }
+        if (-not $autoRestart.Ok) {
+            Add-WorkItem -List $work -Status 'Failed' -Code 'AutoRestartDisableFailed' -Subject ([string]$autoRestart.Error)
+        }
         $explorerGone = [bool](Stop-ExplorerUntilGone)
     }
 
-    Write-Host $Ui.StepShell -ForegroundColor Yellow
     if (-not $manageExplorer) {
         Write-Host $Ui.StepShellSkip -ForegroundColor DarkGray
         Add-WorkItem -List $work -Status 'Skipped' -Code 'ShellSkippedOnlyUwp' -Subject ''
     }
     else {
+        Write-Host $Ui.StepShell -ForegroundColor Yellow
         if (Test-ProcessRunning -Name 'explorer') {
             $explorerGone = [bool](Stop-ExplorerUntilGone)
         }

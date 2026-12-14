@@ -169,6 +169,51 @@ foreach ($needle in @(
     Assert-True "both scripts contain $needle" (($enText.Contains($needle)) -and ($zhText.Contains($needle))) $needle
 }
 
+function Get-CodeLines {
+    param([string]$Text)
+    $lines = New-Object System.Collections.Generic.List[string]
+    $inBlockComment = $false
+    foreach ($raw in @($Text -split "`n")) {
+        $line = $raw.TrimEnd("`r").Trim()
+        if ($inBlockComment) {
+            if ($line -eq '#>' -or $line.EndsWith('#>')) {
+                $inBlockComment = $false
+            }
+            continue
+        }
+        if ($line.StartsWith('<#')) {
+            if (-not $line.Contains('#>')) {
+                $inBlockComment = $true
+            }
+            continue
+        }
+        if ($line.StartsWith('#') -or $line -eq '') {
+            continue
+        }
+        [void]$lines.Add($line)
+    }
+    return $lines
+}
+
+$fnMatch = [regex]::Match($enShared, '(?ms)^function Invoke-RegCommand \{.*?^\}')
+Assert-True 'Invoke-RegCommand is present in the shared region' $fnMatch.Success 'function Invoke-RegCommand was not found'
+$regLines = @(Get-CodeLines -Text $fnMatch.Value)
+$callIndex = -1
+for ($i = 0; $i -lt $regLines.Count; $i++) {
+    if ($regLines[$i].Contains('& $exe @Arguments')) {
+        $callIndex = $i
+        break
+    }
+}
+Assert-True 'Invoke-RegCommand contains a native reg.exe call' ($callIndex -ge 0) 'missing & $exe @Arguments'
+$callLine = [string]$regLines[$callIndex]
+Assert-True 'Invoke-RegCommand does not pipe the native call' ($callLine -notmatch '\|') ('native reg.exe call is still piped: ' + $callLine)
+$nextLine = ''
+if (($callIndex + 1) -lt $regLines.Count) {
+    $nextLine = [string]$regLines[$callIndex + 1]
+}
+Assert-True 'Invoke-RegCommand saves LASTEXITCODE on the next statement' ($nextLine -eq '$exitCode = $LASTEXITCODE') ('expected $exitCode = $LASTEXITCODE immediately after the native call, found: ' + $nextLine)
+
 Import-ScriptFunctions -Path $enPath
 
 function Invoke-Remove {
@@ -424,7 +469,7 @@ try {
     $ini = Join-Path $env:AppData 'qBittorrent\qBittorrent.ini'
     [System.IO.File]::WriteAllText($ini, "[General]`r`nGeometry=abc`r`nDownloads=1`r`n")
     $qb = Clear-QBittorrentGeometry
-    Assert-equal 'qbittorrent updated' $qb.Status 'Updated'
+    Assert-Equal 'qbittorrent updated' $qb.Status 'Updated'
     $iniText = [System.IO.File]::ReadAllText($ini)
     Assert-True 'geometry line removed' ($iniText -notmatch 'Geometry=') $iniText
     Assert-True 'downloads line kept' ($iniText.Contains('Downloads=1')) $iniText
@@ -532,6 +577,98 @@ Assert-True 'fixture unsafe file is rejected' ((-not $unsafeFixtureResult.Ok) -a
 $Ui = @{ StatusSucceeded = 'succeeded'; Demo = 'updated {0} unchanged {1}' }
 $line = Format-WorkLine -Item ([pscustomobject]@{ Status = 'Succeeded'; Code = 'Demo'; Subject = (New-Detail -Parts @('2', '3')) })
 Assert-Equal 'work line formatting' $line 'succeeded: updated 2 unchanged 3'
+
+# Regression tests for script fixes
+$enBytes = [System.IO.File]::ReadAllBytes($enPath)
+$zhBytes = [System.IO.File]::ReadAllBytes($zhPath)
+Assert-True 'english script has UTF-8 BOM' ($enBytes.Length -ge 3 -and $enBytes[0] -eq 0xEF -and $enBytes[1] -eq 0xBB -and $enBytes[2] -eq 0xBF) 'missing BOM'
+Assert-True 'chinese script has UTF-8 BOM' ($zhBytes.Length -ge 3 -and $zhBytes[0] -eq 0xEF -and $zhBytes[1] -eq 0xBB -and $zhBytes[2] -eq 0xBF) 'missing BOM'
+Assert-True 'scripts do not assign to automatic $matches variable' (($enShared -notmatch '\$matches\s*=') -and ($zhShared -notmatch '\$matches\s*=')) 'found $matches assignment'
+Assert-True 'settings.dat cleanup does not parse localized unable to find text' ($enShared.IndexOf('unable to find') -lt 0) 'found localized unable to find check'
+
+foreach ($badJson in @(
+        '{"x": TRUE, "drop": 1}',
+        '{"x": False, "drop": 1}',
+        '{"x": NULL, "drop": 1}',
+        '{"x": "\N", "drop": 1}',
+        '{"x": "\T", "drop": 1}',
+        '{"x": "\U0041", "drop": 1}'
+    )) {
+    $badRes = Invoke-Remove -Text $badJson -Rules @(@{ Name = 'drop'; ParentPath = @() })
+    Assert-True ("strict jsonc rejects invalid syntax: $badJson") ((-not $badRes.Ok) -and ($badRes.Text -eq $badJson)) ($badRes.Text)
+    $fallbackRules = Get-JsoncRuleList -Rules @(@{ Name = 'drop'; ParentPath = @() })
+    $fallbackRes = Remove-FirstJsoncProperty -Text $badJson -Rules $fallbackRules
+    Assert-True ("powershell fallback rejects invalid syntax: $badJson") ((-not $fallbackRes.Ok) -and ($fallbackRes.Text -eq $badJson)) ($fallbackRes.Text)
+}
+
+$bigItems = (1..1500 | ForEach-Object { '"k' + $_ + '":{"a":12345,"b":"sample string","c":[1,2,3,true,false,null]}' }) -join ','
+$bigJson = '{"browser":{"window_placement":{"left":1},"window_placement_popup":{"left":2},"app_window_placement":{"x":3},"keep":true},' + $bigItems + '}'
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+$bigRes = Invoke-Remove -Text $bigJson -Rules $browserRules
+$sw.Stop()
+Assert-True 'large json edit ok and changed' ($bigRes.Ok -and $bigRes.Changed) $bigRes.Error
+Assert-True 'large json edit removes all browser placement keys' ((-not $bigRes.Text.Contains('window_placement')) -and ($bigRes.Text.Contains('"keep":true'))) ''
+Assert-True 'large json edit completes quickly (<5s)' ($sw.ElapsedMilliseconds -lt 5000) ("elapsed ms: " + $sw.ElapsedMilliseconds)
+
+$savedAppData = $env:AppData
+$savedLocalAppData = $env:LocalAppData
+try {
+    $env:AppData = ''
+    $env:LocalAppData = ''
+    $uwpEmpty = Clear-UwpWindowHives
+    Assert-Equal 'Clear-UwpWindowHives handles empty LocalAppData' $uwpEmpty.Attempted 0
+    $chromEmpty = @(Clear-ChromiumWindowPlacement)
+    Assert-Equal 'Clear-ChromiumWindowPlacement handles empty env vars' $chromEmpty.Count 0
+    $vsEmpty = @(Clear-VsCodeWindowState)
+    Assert-Equal 'Clear-VsCodeWindowState handles empty AppData' $vsEmpty.Count 0
+    $qbEmpty = Clear-QBittorrentGeometry
+    Assert-Equal 'Clear-QBittorrentGeometry handles empty AppData' $qbEmpty.Status 'Missing'
+}
+finally {
+    $env:AppData = $savedAppData
+    $env:LocalAppData = $savedLocalAppData
+}
+
+$lockTemp = Join-Path ([System.IO.Path]::GetTempPath()) ('rwp-qblock-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path (Join-Path $lockTemp 'qBittorrent') -Force | Out-Null
+$lockedIni = Join-Path $lockTemp 'qBittorrent\qBittorrent.ini'
+[System.IO.File]::WriteAllText($lockedIni, "[General]`r`nGeometry=abc`r`n")
+$savedAppData2 = $env:AppData
+$lockStream = $null
+try {
+    $env:AppData = $lockTemp
+    $lockStream = [System.IO.File]::Open($lockedIni, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    $qbLocked = Clear-QBittorrentGeometry
+    Assert-Equal 'locked qBittorrent.ini reports Failed instead of Unchanged' $qbLocked.Status 'Failed'
+}
+finally {
+    if ($null -ne $lockStream) { $lockStream.Dispose() }
+    $env:AppData = $savedAppData2
+    if (Test-Path -LiteralPath $lockTemp) { Remove-Item -LiteralPath $lockTemp -Recurse -Force }
+}
+
+$spaceQuery = @"
+HKEY_USERS\RWPabc\Windows
+    iWindowPos 1920x1080    REG_DWORD    0x1
+    Other Value    REG_SZ    keep
+
+HKEY_USERS\RWPabc\LocalState\ApplicationView
+HKEY_USERS\RWPabc\LocalState\applicationview\Sub
+    iWindowPosSub    REG_DWORD    0x2
+"@
+$spacePlan = Get-HeliumDeletionPlan -QueryOutput $spaceQuery -HiveName 'RWPabc'
+$spaceValues = @($spacePlan.Values | ForEach-Object { $_.Key + '!' + $_.Name })
+Assert-True 'iWindowPos value with spaces is selected' ($spaceValues -contains 'HKEY_USERS\RWPabc\Windows!iWindowPos 1920x1080') ($spaceValues -join ' | ')
+Assert-True 'value under differently-cased covered key is not listed separately' ($spaceValues -notcontains 'HKEY_USERS\RWPabc\LocalState\applicationview\Sub!iWindowPosSub') ($spaceValues -join ' | ')
+
+$subkeyQuery = @"
+HKEY_USERS\RWPabc\LocalState
+HKEY_USERS\RWPabc\LocalStateOther
+HKEY_USERS\RWPabc\LocalState\ApplicationView
+"@
+Assert-True 'subkey helper matches exact LocalState' (Test-RegQueryContainsSubkey -QueryOutput $subkeyQuery -HiveName 'RWPabc' -RelativePath 'LocalState') ''
+Assert-True 'subkey helper matches case-insensitively' (Test-RegQueryContainsSubkey -QueryOutput $subkeyQuery -HiveName 'RWPabc' -RelativePath 'localstate\applicationview') ''
+Assert-True 'subkey helper does not prefix-match' (-not (Test-RegQueryContainsSubkey -QueryOutput $subkeyQuery -HiveName 'RWPabc' -RelativePath 'Local')) ''
 
 Write-Host ''
 Write-Host ("Passed: {0}  Failed: {1}" -f $passed, $failed)
