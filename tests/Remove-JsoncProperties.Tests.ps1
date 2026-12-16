@@ -669,6 +669,175 @@ HKEY_USERS\RWPabc\LocalState\ApplicationView
 Assert-True 'subkey helper matches exact LocalState' (Test-RegQueryContainsSubkey -QueryOutput $subkeyQuery -HiveName 'RWPabc' -RelativePath 'LocalState') ''
 Assert-True 'subkey helper matches case-insensitively' (Test-RegQueryContainsSubkey -QueryOutput $subkeyQuery -HiveName 'RWPabc' -RelativePath 'localstate\applicationview') ''
 Assert-True 'subkey helper does not prefix-match' (-not (Test-RegQueryContainsSubkey -QueryOutput $subkeyQuery -HiveName 'RWPabc' -RelativePath 'Local')) ''
+Assert-True 'subkey helper ignores indented lines' (-not (Test-RegQueryContainsSubkey -QueryOutput '    HKEY_USERS\RWPabc\LocalState' -HiveName 'RWPabc' -RelativePath 'LocalState')) ''
+
+# Second-pass hardening regression tests
+Assert-True 'scripts do not call bare Start-Process explorer.exe' (($enShared.IndexOf("Start-Process -FilePath 'explorer.exe'") -lt 0) -and ($zhShared.IndexOf("Start-Process -FilePath 'explorer.exe'") -lt 0)) 'bare explorer.exe found'
+Assert-True 'scripts do not call bare & taskkill.exe' (($enShared.IndexOf('& taskkill.exe') -lt 0) -and ($zhShared.IndexOf('& taskkill.exe') -lt 0)) 'bare taskkill.exe found'
+Assert-True 'scripts use RegistryKey DeleteSubKeyTree instead of RegistryProvider Remove-Item on ShellBags' ($enShared.Contains('DeleteSubKeyTree')) 'missing DeleteSubKeyTree'
+
+$regResolved = Resolve-System32Executable -FileName 'reg.exe'
+$taskkillResolved = Resolve-System32Executable -FileName 'taskkill.exe'
+$explorerResolved = Resolve-WindowsExecutable -FileName 'explorer.exe'
+Assert-True 'reg.exe resolves to a rooted path' ([System.IO.Path]::IsPathRooted($regResolved) -and (Test-Path -LiteralPath $regResolved)) $regResolved
+Assert-True 'taskkill.exe resolves to a rooted path' ([System.IO.Path]::IsPathRooted($taskkillResolved) -and (Test-Path -LiteralPath $taskkillResolved)) $taskkillResolved
+Assert-True 'explorer.exe resolves to a rooted path' ([System.IO.Path]::IsPathRooted($explorerResolved) -and (Test-Path -LiteralPath $explorerResolved)) $explorerResolved
+Assert-True 'Get-BackupRootDirectory works when PSScriptRoot is empty' ((Get-BackupRootDirectory).EndsWith('\backups')) (Get-BackupRootDirectory)
+
+Assert-True 'traditional chinese access denied is unavailable' (Test-RegAccessUnavailable -Text ([string]([char]0x5B58) + [char]0x53D6 + [char]0x88AB + [char]0x62D2)) 'denied-zh-tw'
+Assert-Equal 'Registry:: provider path conversion' (ConvertTo-RegExePath -PsPath 'Microsoft.PowerShell.Core\Registry::HKEY_CURRENT_USER\Software\Test') 'HKEY_CURRENT_USER\Software\Test'
+
+$strRuleSingle = Remove-JsoncProperties -Text '{"initialPosition":"0,0","keep":1}' -Rules 'initialPosition'
+Assert-Equal 'string rule removes root property' $strRuleSingle.Text '{"keep":1}'
+$strRuleArray = Remove-JsoncProperties -Text '{"a":1,"drop":2}' -Rules @('drop')
+Assert-Equal 'string array rule removes root property' $strRuleArray.Text '{"a":1}'
+
+$Ui = @{
+    StatusSkipped = 'skipped'
+    StatusFailed  = 'failed'
+    TwoArgs       = 'file {0} err {1}'
+    OneArg        = 'failed: {0}'
+}
+$braceCollision = Format-WorkLine -Item ([pscustomobject]@{
+        Status  = 'Skipped'
+        Code    = 'TwoArgs'
+        Subject = (New-Detail -Parts @('C:\Users\{1}\settings.json', 'bad json'))
+    })
+Assert-Equal 'Format-WorkLine does not corrupt {1} inside first argument' $braceCollision 'skipped: file C:\Users\{1}\settings.json err bad json'
+$emptySubjectLine = Format-WorkLine -Item ([pscustomobject]@{
+        Status  = 'Failed'
+        Code    = 'OneArg'
+        Subject = ''
+    })
+Assert-Equal 'Format-WorkLine replaces placeholder on empty subject' $emptySubjectLine 'failed: failed: '
+Assert-Equal 'Format-SingleLineText collapses multiline reg output' (Format-SingleLineText -Text "ERROR: Access is denied.`r`nMore detail`n") 'ERROR: Access is denied. More detail'
+
+$origInvokeReg = (Get-Command -Name 'Invoke-RegCommand' -CommandType Function).ScriptBlock
+try {
+    Set-Item -Path 'Function:global:Invoke-RegCommand' -Value {
+        param([string[]]$Arguments)
+        if ($Arguments[0] -eq 'load') {
+            return [pscustomobject]@{ ExitCode = 0; Output = '' }
+        }
+        if ($Arguments[0] -eq 'unload') {
+            return [pscustomobject]@{ ExitCode = 1; Output = 'ERROR: Access is denied.' }
+        }
+        return [pscustomobject]@{ ExitCode = 0; Output = '' }
+    }
+    $stuckHive = Invoke-LoadedHiveAction -HiveFile 'C:\dummy\settings.dat' -Action {
+        param($h)
+        return [pscustomobject]@{ Ok = $false; Cleaned = $false; Error = 'ERROR: Access is denied.' }
+    }
+    Assert-True 'unload failure is marked Failed and not swallowed as InUse' ($stuckHive.Failed -and (-not $stuckHive.InUse) -and (-not $stuckHive.Unloaded)) ("Failed=$($stuckHive.Failed) InUse=$($stuckHive.InUse)")
+
+    Set-Item -Path 'Function:global:Invoke-RegCommand' -Value {
+        param([string[]]$Arguments)
+        return [pscustomobject]@{ ExitCode = 0; Output = '' }
+    }
+    $cleanUnloadUnavailable = Invoke-LoadedHiveAction -HiveFile 'C:\dummy\settings.dat' -Action {
+        param($h)
+        return [pscustomobject]@{ Ok = $false; Cleaned = $false; Error = 'ERROR: Access is denied.' }
+    }
+    Assert-True 'access denied with successful unload is marked InUse and not Failed' ($cleanUnloadUnavailable.InUse -and (-not $cleanUnloadUnavailable.Failed) -and $cleanUnloadUnavailable.Unloaded) ("Failed=$($cleanUnloadUnavailable.Failed) InUse=$($cleanUnloadUnavailable.InUse)")
+}
+finally {
+    Set-Item -Path 'Function:global:Invoke-RegCommand' -Value $origInvokeReg
+}
+
+$p2Temp = Join-Path ([System.IO.Path]::GetTempPath()) ('rwp-p2-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $p2Temp -Force | Out-Null
+$savedApp = $env:AppData
+$savedLoc = $env:LocalAppData
+try {
+    $env:AppData = Join-Path $p2Temp 'roaming'
+    $env:LocalAppData = Join-Path $p2Temp 'local'
+    New-Item -ItemType Directory -Path (Join-Path $env:AppData 'qBittorrent') -Force | Out-Null
+    $qbIni = Join-Path $env:AppData 'qBittorrent\qBittorrent.ini'
+    $qbContent = @(
+        '; MainWindow\Geometry=commented',
+        '# Geometry=hash-comment',
+        '[Application]',
+        'Session\DefaultSavePath=D:\Courses\Geometry=101',
+        'MainWindow\geometry=@ByteArray(123)',
+        'Preferences\General\Geometry=@ByteArray(456)'
+    ) -join "`r`n"
+    [System.IO.File]::WriteAllText($qbIni, $qbContent + "`r`n")
+    $qbRes = Clear-QBittorrentGeometry
+    Assert-Equal 'qbittorrent precision edit status' $qbRes.Status 'Updated'
+    $qbAfter = [System.IO.File]::ReadAllText($qbIni)
+    Assert-True 'qbittorrent keeps semicolon comment with Geometry=' ($qbAfter.Contains('; MainWindow\Geometry=commented')) $qbAfter
+    Assert-True 'qbittorrent keeps hash comment with Geometry=' ($qbAfter.Contains('# Geometry=hash-comment')) $qbAfter
+    Assert-True 'qbittorrent keeps value containing Geometry=' ($qbAfter.Contains('Session\DefaultSavePath=D:\Courses\Geometry=101')) $qbAfter
+    Assert-True 'qbittorrent removes real geometry keys' ((-not $qbAfter.Contains('@ByteArray(123)')) -and (-not $qbAfter.Contains('@ByteArray(456)'))) $qbAfter
+
+    # Electron exclusions & junction protection
+    $realElectronDir = Join-Path $env:LocalAppData 'RealElectronApp'
+    $tempDir = Join-Path $env:LocalAppData 'Temp\SomeTemp'
+    $pkgDir = Join-Path $env:LocalAppData 'Packages\SomePkg'
+    $outsideDir = Join-Path $p2Temp 'outside-target'
+    $junctionDir = Join-Path $env:AppData 'LinkedWorkspace'
+    foreach ($d in @($realElectronDir, $tempDir, $pkgDir, $outsideDir)) {
+        New-Item -ItemType Directory -Path $d -Force | Out-Null
+    }
+    $realFile = Join-Path $realElectronDir 'window-state.json'
+    $tempFile = Join-Path $tempDir 'window-state.json'
+    $pkgFile = Join-Path $pkgDir 'window-state.json'
+    $outsideFile = Join-Path $outsideDir 'window-state.json'
+    [System.IO.File]::WriteAllText($realFile, '{"w":1}')
+    [System.IO.File]::WriteAllText($tempFile, '{"w":2}')
+    [System.IO.File]::WriteAllText($pkgFile, '{"w":3}')
+    [System.IO.File]::WriteAllText($outsideFile, '{"w":4}')
+    Assert-True 'Test-IsReparseDirectory detects reparse attribute' (Test-IsReparseDirectory -DirectoryInfo ([pscustomobject]@{ Attributes = ([System.IO.FileAttributes]::Directory -bor [System.IO.FileAttributes]::ReparsePoint) })) ''
+    Assert-True 'Test-IsReparseDirectory allows normal directory' (-not (Test-IsReparseDirectory -DirectoryInfo ([pscustomobject]@{ Attributes = [System.IO.FileAttributes]::Directory }))) ''
+    $junctionCreated = $false
+    try {
+        New-Item -ItemType Junction -Path $junctionDir -Value $outsideDir -ErrorAction Stop | Out-Null
+        $junctionCreated = $true
+    }
+    catch {
+        $junctionCreated = $false
+    }
+    $elRes = Clear-ElectronWindowStateFiles
+    Assert-True 'real LocalAppData electron state deleted' (-not (Test-Path -LiteralPath $realFile)) $realFile
+    Assert-True 'LocalAppData Temp is excluded from electron scan' (Test-Path -LiteralPath $tempFile) $tempFile
+    Assert-True 'LocalAppData Packages is excluded from electron scan' (Test-Path -LiteralPath $pkgFile) $pkgFile
+    if ($junctionCreated) {
+        Assert-True 'directory junction target is not traversed or deleted' (Test-Path -LiteralPath $outsideFile) $outsideFile
+        [System.IO.Directory]::Delete($junctionDir)
+    }
+
+    # Atomic save preserves original file on locked destination and leaves no .tmp behind
+    $atomicTarget = Join-Path $p2Temp 'atomic.json'
+    [System.IO.File]::WriteAllText($atomicTarget, '{"keep":"intact"}')
+    Save-Utf8NoBomWithBackup -FilePath $atomicTarget -Content '{"keep":"updated"}'
+    Assert-Equal 'atomic save updates file' ([System.IO.File]::ReadAllText($atomicTarget)) '{"keep":"updated"}'
+    $leftoverTmp = @(Get-ChildItem -LiteralPath $p2Temp -Filter '*.tmp' -Force)
+    Assert-Equal 'atomic save leaves no temporary files' $leftoverTmp.Count 0
+    $readLock = [System.IO.File]::Open($atomicTarget, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    try {
+        $threw = $false
+        try {
+            Save-Utf8NoBomWithBackup -FilePath $atomicTarget -Content '{"keep":"broken"}'
+        }
+        catch {
+            $threw = $true
+        }
+        Assert-True 'atomic save throws when destination is locked' $threw ''
+    }
+    finally {
+        $readLock.Dispose()
+    }
+    Assert-Equal 'locked destination is not truncated on failed atomic save' ([System.IO.File]::ReadAllText($atomicTarget)) '{"keep":"updated"}'
+    $leftoverTmp2 = @(Get-ChildItem -LiteralPath $p2Temp -Filter '*.tmp' -Force)
+    Assert-Equal 'failed atomic save cleans up temporary file' $leftoverTmp2.Count 0
+}
+finally {
+    $env:AppData = $savedApp
+    $env:LocalAppData = $savedLoc
+    if (Test-Path -LiteralPath $p2Temp) {
+        Remove-Item -LiteralPath $p2Temp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
 
 Write-Host ''
 Write-Host ("Passed: {0}  Failed: {1}" -f $passed, $failed)

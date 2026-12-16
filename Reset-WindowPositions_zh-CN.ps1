@@ -135,6 +135,11 @@ function Add-WorkItem {
         })
 }
 
+function Format-SingleLineText {
+    param([AllowEmptyString()][string]$Text)
+    return (([string]$Text -replace '[\r\n]+', ' ').Trim())
+}
+
 function Format-WorkLine {
     param($Item)
     $statusKey = 'Status' + [string]$Item.Status
@@ -146,14 +151,16 @@ function Format-WorkLine {
     if ([string]::IsNullOrEmpty($template)) {
         $template = [string]$Item.Code
     }
-    $text = $template
-    if (-not [string]::IsNullOrEmpty([string]$Item.Subject)) {
-        $parts = ([string]$Item.Subject).Split([char]0x1E)
-        for ($index = 0; $index -lt $parts.Count; $index++) {
-            $token = '{' + $index + '}'
-            $text = $text.Replace($token, [string]$parts[$index])
-        }
-    }
+    $rawSubject = [string]$Item.Subject
+    $parts = $rawSubject.Split([char]0x1E)
+    $text = [regex]::Replace($template, '\{(\d+)\}', {
+            param($m)
+            $idx = [int]$m.Groups[1].Value
+            if ($idx -lt $parts.Count) {
+                return [string]$parts[$idx]
+            }
+            return $m.Value
+        })
     return ('{0}: {1}' -f $statusLabel, $text)
 }
 
@@ -603,6 +610,9 @@ function Get-JsoncRuleList {
             if ($rule.Contains('ParentPath')) {
                 $rawParent = $rule['ParentPath']
             }
+        }
+        elseif ($rule -is [string]) {
+            $name = [string]$rule
         }
         else {
             $name = [string]$rule.Name
@@ -1261,7 +1271,27 @@ function Save-Utf8NoBomWithBackup {
     )
     Backup-FileOnce -FilePath $FilePath
     $utf8NoBom = New-Object System.Text.UTF8Encoding $false
-    [System.IO.File]::WriteAllText($FilePath, $Content, $utf8NoBom)
+    $parentDir = Split-Path -Parent $FilePath
+    $leafName = Split-Path -Leaf $FilePath
+    if ([string]::IsNullOrEmpty($parentDir)) {
+        [System.IO.File]::WriteAllText($FilePath, $Content, $utf8NoBom)
+        return
+    }
+    $tempPath = Join-Path $parentDir ('.' + $leafName + '.' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [System.IO.File]::WriteAllText($tempPath, $Content, $utf8NoBom)
+        if (Test-Path -LiteralPath $FilePath) {
+            [System.IO.File]::Replace($tempPath, $FilePath, [NullString]::Value, $true)
+        }
+        else {
+            Move-Item -LiteralPath $tempPath -Destination $FilePath -Force -ErrorAction Stop
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $tempPath) {
+            Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 function Edit-JsoncPropertiesFile {
@@ -1319,6 +1349,42 @@ function Add-FileEditResults {
     }
 }
 
+function Resolve-System32Executable {
+    param([Parameter(Mandatory = $true)][string]$FileName)
+    if (-not [string]::IsNullOrEmpty([string]$env:SystemRoot)) {
+        if ([Environment]::Is64BitOperatingSystem -and (-not [Environment]::Is64BitProcess)) {
+            $sysnative = Join-Path (Join-Path $env:SystemRoot 'Sysnative') $FileName
+            if (Test-Path -LiteralPath $sysnative) {
+                return $sysnative
+            }
+        }
+        $system32 = Join-Path (Join-Path $env:SystemRoot 'System32') $FileName
+        if (Test-Path -LiteralPath $system32) {
+            return $system32
+        }
+    }
+    return $FileName
+}
+
+function Resolve-WindowsExecutable {
+    param([Parameter(Mandatory = $true)][string]$FileName)
+    if (-not [string]::IsNullOrEmpty([string]$env:SystemRoot)) {
+        $candidate = Join-Path $env:SystemRoot $FileName
+        if (Test-Path -LiteralPath $candidate) {
+            return $candidate
+        }
+    }
+    return $FileName
+}
+
+function Get-BackupRootDirectory {
+    $baseRoot = $PSScriptRoot
+    if ([string]::IsNullOrEmpty([string]$baseRoot)) {
+        $baseRoot = (Get-Location).Path
+    }
+    return (Join-Path $baseRoot 'backups')
+}
+
 function Invoke-RegCommand {
     <#
         Each argument is a separate process argument. The runtime quotes arguments that
@@ -1327,13 +1393,7 @@ function Invoke-RegCommand {
         Windows PowerShell 5.1 can lose $LASTEXITCODE after piping a native command.
     #>
     param([Parameter(Mandatory = $true)][string[]]$Arguments)
-    $exe = 'reg.exe'
-    if (-not [string]::IsNullOrEmpty([string]$env:SystemRoot)) {
-        $candidate = Join-Path $env:SystemRoot 'System32\reg.exe'
-        if (Test-Path -LiteralPath $candidate) {
-            $exe = $candidate
-        }
-    }
+    $exe = Resolve-System32Executable -FileName 'reg.exe'
     $previous = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
@@ -1392,6 +1452,9 @@ function ConvertTo-RegExePath {
     }
     if ($PsPath -like 'HKLM:*') {
         return 'HKLM\' + $PsPath.Substring(5).TrimStart(':', '\')
+    }
+    if ($PsPath -match '^(?:Microsoft\.PowerShell\.Core\\)?Registry::(.+)$') {
+        return [string]$Matches[1]
     }
     return $PsPath
 }
@@ -1567,6 +1630,7 @@ function Test-ProcessRunning {
 
 function Stop-ExplorerUntilGone {
     param([int]$MaxAttempts = 10)
+    $taskkillExe = Resolve-System32Executable -FileName 'taskkill.exe'
     for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
         $procs = @(Get-SessionProcesses -Name 'explorer')
         if ($procs.Count -eq 0) {
@@ -1580,7 +1644,7 @@ function Stop-ExplorerUntilGone {
         $ErrorActionPreference = 'Continue'
         try {
             foreach ($proc in $procs) {
-                & taskkill.exe /F /PID $proc.Id 2>$null | Out-Null
+                & $taskkillExe /F /PID $proc.Id 2>$null | Out-Null
             }
         }
         catch {
@@ -1597,8 +1661,9 @@ function Start-ExplorerIfNotRunning {
     if (Test-ProcessRunning -Name 'explorer') {
         return [pscustomobject]@{ Started = $false; AlreadyRunning = $true; Error = $null }
     }
+    $explorerExe = Resolve-WindowsExecutable -FileName 'explorer.exe'
     try {
-        Start-Process -FilePath 'explorer.exe' -ErrorAction Stop | Out-Null
+        Start-Process -FilePath $explorerExe -ErrorAction Stop | Out-Null
         return [pscustomobject]@{ Started = $true; AlreadyRunning = $false; Error = $null }
     }
     catch {
@@ -1607,34 +1672,55 @@ function Start-ExplorerIfNotRunning {
 }
 
 function Stop-ImageNames {
-    param([string[]]$Names)
-    $still = New-Object System.Collections.Generic.List[string]
+    param(
+        [string[]]$Names,
+        [int]$MaxPasses = 3
+    )
+    $taskkillExe = Resolve-System32Executable -FileName 'taskkill.exe'
+    $sessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+    $normalizedNames = New-Object System.Collections.Generic.List[string]
     foreach ($name in @($Names)) {
         if ([string]::IsNullOrEmpty([string]$name)) {
             continue
         }
-        $procName = $name -replace '\.exe$', ''
-        $procs = @(Get-SessionProcesses -Name $procName)
-        foreach ($proc in $procs) {
-            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-            $previous = $ErrorActionPreference
-            $ErrorActionPreference = 'Continue'
-            try {
-                & taskkill.exe /F /PID $proc.Id 2>$null | Out-Null
-            }
-            catch {
-            }
-            finally {
-                $ErrorActionPreference = $previous
-            }
+        $procName = ([string]$name) -replace '\.exe$', ''
+        if (-not ($normalizedNames -contains $procName)) {
+            [void]$normalizedNames.Add($procName)
         }
     }
-    Start-Sleep -Milliseconds 300
-    foreach ($name in @($Names)) {
-        if ([string]::IsNullOrEmpty([string]$name)) {
-            continue
+    for ($pass = 1; $pass -le $MaxPasses; $pass++) {
+        $targets = New-Object System.Collections.Generic.List[object]
+        foreach ($procName in $normalizedNames) {
+            foreach ($proc in @(Get-SessionProcesses -Name $procName)) {
+                [void]$targets.Add([pscustomobject]@{ Id = [int]$proc.Id; Name = $procName })
+            }
         }
-        $procName = $name -replace '\.exe$', ''
+        if ($targets.Count -eq 0) {
+            break
+        }
+        foreach ($target in $targets) {
+            Stop-Process -Id $target.Id -Force -ErrorAction SilentlyContinue
+        }
+        Start-Sleep -Milliseconds 150
+        foreach ($target in $targets) {
+            $alive = Get-Process -Id $target.Id -ErrorAction SilentlyContinue
+            if ($null -ne $alive -and $alive.SessionId -eq $sessionId -and $alive.ProcessName -ieq $target.Name) {
+                $previous = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                try {
+                    & $taskkillExe /F /PID $target.Id 2>$null | Out-Null
+                }
+                catch {
+                }
+                finally {
+                    $ErrorActionPreference = $previous
+                }
+            }
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    $still = New-Object System.Collections.Generic.List[string]
+    foreach ($procName in $normalizedNames) {
         if (Test-ProcessRunning -Name $procName) {
             [void]$still.Add($procName)
         }
@@ -1654,17 +1740,17 @@ function Clear-ExplorerWindowRegistry {
         'HKCU:\Software\Microsoft\Windows\Shell\BagMRU',
         'HKCU:\Software\Microsoft\Windows\Shell\Bags'
     )
-    $deleteKeys = @(
-        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Streams',
-        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StreamMRU',
-        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\WindowPosition',
-        'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\BagMRU',
-        'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags',
-        'HKCU:\Software\Microsoft\Windows\Shell\BagMRU',
-        'HKCU:\Software\Microsoft\Windows\Shell\Bags'
+    $deleteSubKeys = @(
+        'Software\Microsoft\Windows\CurrentVersion\Explorer\Streams',
+        'Software\Microsoft\Windows\CurrentVersion\Explorer\StreamMRU',
+        'Software\Microsoft\Windows\CurrentVersion\Explorer\WindowPosition',
+        'Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\BagMRU',
+        'Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags',
+        'Software\Microsoft\Windows\Shell\BagMRU',
+        'Software\Microsoft\Windows\Shell\Bags'
     )
     $propertyEdits = @(
-        @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Names = @('TaskbarRestoredPlacement', 'WindowPlacement', 'FolderViewOptions') }
+        @{ SubKey = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Names = @('TaskbarRestoredPlacement', 'WindowPlacement', 'FolderViewOptions') }
     )
     $export = Export-RegistryKeyBackups -Keys $exportKeys -BackupDirectory $BackupDirectory
     if ($export.Failed.Count -gt 0) {
@@ -1679,41 +1765,70 @@ function Clear-ExplorerWindowRegistry {
     $removedProperties = 0
     $deletedKeys = 0
     $errors = New-Object System.Collections.Generic.List[string]
-    foreach ($edit in $propertyEdits) {
-        if (-not (Test-Path -LiteralPath $edit.Path)) {
-            continue
-        }
-        try {
-            $item = Get-Item -LiteralPath $edit.Path -ErrorAction Stop
-            $existing = @($item.Property)
-            foreach ($propName in @($edit.Names)) {
-                $has = $false
-                foreach ($existingName in $existing) {
-                    if ($existingName -eq $propName) {
-                        $has = $true
-                        break
+    $cuHive = $null
+    try {
+        $cuHive = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+            [Microsoft.Win32.RegistryHive]::CurrentUser,
+            [Microsoft.Win32.RegistryView]::Registry64)
+        foreach ($edit in $propertyEdits) {
+            $targetKey = $null
+            try {
+                $targetKey = $cuHive.OpenSubKey($edit.SubKey, $true)
+                if ($null -eq $targetKey) {
+                    continue
+                }
+                $existing = @($targetKey.GetValueNames())
+                foreach ($propName in @($edit.Names)) {
+                    $has = $false
+                    foreach ($existingName in $existing) {
+                        if ($existingName -ieq $propName) {
+                            $has = $true
+                            break
+                        }
+                    }
+                    if ($has) {
+                        $targetKey.DeleteValue($propName, $false)
+                        $removedProperties = $removedProperties + 1
                     }
                 }
-                if ($has) {
-                    Remove-ItemProperty -LiteralPath $edit.Path -Name $propName -ErrorAction Stop
-                    $removedProperties = $removedProperties + 1
+            }
+            catch {
+                [void]$errors.Add(('HKCU\' + $edit.SubKey) + ': ' + $_.Exception.Message)
+            }
+            finally {
+                if ($null -ne $targetKey) {
+                    $targetKey.Close()
                 }
             }
         }
-        catch {
-            [void]$errors.Add($edit.Path + ': ' + $_.Exception.Message)
+        foreach ($subKey in $deleteSubKeys) {
+            $probe = $null
+            try {
+                $probe = $cuHive.OpenSubKey($subKey, $false)
+                if ($null -eq $probe) {
+                    continue
+                }
+                $probe.Close()
+                $probe = $null
+                $cuHive.DeleteSubKeyTree($subKey, $false)
+                $deletedKeys = $deletedKeys + 1
+            }
+            catch {
+                [void]$errors.Add(('HKCU\' + $subKey) + ': ' + $_.Exception.Message)
+            }
+            finally {
+                if ($null -ne $probe) {
+                    $probe.Close()
+                }
+            }
         }
     }
-    foreach ($key in $deleteKeys) {
-        if (-not (Test-Path -LiteralPath $key)) {
-            continue
-        }
-        try {
-            Remove-Item -LiteralPath $key -Recurse -Force -ErrorAction Stop
-            $deletedKeys = $deletedKeys + 1
-        }
-        catch {
-            [void]$errors.Add($key + ': ' + $_.Exception.Message)
+    catch {
+        [void]$errors.Add('HKCU: ' + $_.Exception.Message)
+    }
+    finally {
+        if ($null -ne $cuHive) {
+            $cuHive.Close()
         }
     }
     return [pscustomobject]@{
@@ -1732,6 +1847,11 @@ function Clear-DisplayTopology {
         'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Connectivity',
         'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\ScaleFactors'
     )
+    $parentSubKeys = @(
+        'SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Configuration',
+        'SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Connectivity',
+        'SYSTEM\CurrentControlSet\Control\GraphicsDrivers\ScaleFactors'
+    )
     $export = Export-RegistryKeyBackups -Keys $parents -BackupDirectory $BackupDirectory
     if ($export.Failed.Count -gt 0) {
         return [pscustomobject]@{
@@ -1743,25 +1863,55 @@ function Clear-DisplayTopology {
     }
     $deleted = 0
     $errors = New-Object System.Collections.Generic.List[string]
-    foreach ($parent in $parents) {
-        if (-not (Test-Path -LiteralPath $parent)) {
-            continue
-        }
-        try {
-            $children = @(Get-ChildItem -LiteralPath $parent -ErrorAction Stop)
-        }
-        catch {
-            [void]$errors.Add($parent + ': ' + $_.Exception.Message)
-            continue
-        }
-        foreach ($child in $children) {
+    $lmHive = $null
+    try {
+        $lmHive = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+            [Microsoft.Win32.RegistryHive]::LocalMachine,
+            [Microsoft.Win32.RegistryView]::Registry64)
+        foreach ($subKey in $parentSubKeys) {
+            $readProbe = $null
+            $parentKey = $null
             try {
-                Remove-Item -LiteralPath $child.PSPath -Recurse -Force -ErrorAction Stop
-                $deleted = $deleted + 1
+                $readProbe = $lmHive.OpenSubKey($subKey, $false)
+                if ($null -eq $readProbe) {
+                    continue
+                }
+                $readProbe.Close()
+                $readProbe = $null
+                $parentKey = $lmHive.OpenSubKey($subKey, $true)
+                if ($null -eq $parentKey) {
+                    throw 'Key is not writable.'
+                }
+                $childNames = @($parentKey.GetSubKeyNames())
+                foreach ($childName in $childNames) {
+                    try {
+                        $parentKey.DeleteSubKeyTree($childName, $false)
+                        $deleted = $deleted + 1
+                    }
+                    catch {
+                        [void]$errors.Add(('HKLM\' + $subKey + '\' + $childName) + ': ' + $_.Exception.Message)
+                    }
+                }
             }
             catch {
-                [void]$errors.Add($child.PSPath + ': ' + $_.Exception.Message)
+                [void]$errors.Add(('HKLM\' + $subKey) + ': ' + $_.Exception.Message)
             }
+            finally {
+                if ($null -ne $readProbe) {
+                    $readProbe.Close()
+                }
+                if ($null -ne $parentKey) {
+                    $parentKey.Close()
+                }
+            }
+        }
+    }
+    catch {
+        [void]$errors.Add('HKLM: ' + $_.Exception.Message)
+    }
+    finally {
+        if ($null -ne $lmHive) {
+            $lmHive.Close()
         }
     }
     return [pscustomobject]@{
@@ -1784,9 +1934,12 @@ function Get-HeliumDeletionPlan {
     $rootHku = 'HKU\' + $HiveName
     foreach ($rawLine in ($QueryOutput -split "`n")) {
         $line = $rawLine.TrimEnd("`r")
+        if ([string]::IsNullOrEmpty($line)) {
+            continue
+        }
         if ($line -match '^(HKEY_USERS\\|HKU\\)') {
-            $currentKey = $line.Trim()
-            if ($currentKey -eq $rootUsers -or $currentKey -eq $rootHku) {
+            $currentKey = $line
+            if ($currentKey -ieq $rootUsers -or $currentKey -ieq $rootHku) {
                 continue
             }
             $leaf = $currentKey.Split('\')[-1]
@@ -1842,7 +1995,7 @@ function Test-RegQueryContainsSubkey {
     $targetUsers = 'HKEY_USERS\' + $HiveName + '\' + $rel
     $targetHku = 'HKU\' + $HiveName + '\' + $rel
     foreach ($rawLine in ($QueryOutput -split "`n")) {
-        $line = $rawLine.TrimEnd("`r").Trim()
+        $line = $rawLine.TrimEnd("`r")
         if ($line -ieq $targetUsers -or $line -ieq $targetHku) {
             return $true
         }
@@ -1852,7 +2005,7 @@ function Test-RegQueryContainsSubkey {
 
 function Test-RegAccessUnavailable {
     param([AllowEmptyString()][string]$Text)
-    return [bool]($Text -match '(?i)access is denied|拒绝访问|being used by another process|used by another process|sharing violation|另一个进程|正由另一|另一個程序')
+    return [bool]($Text -match '(?i)access is denied|拒绝访问|存取被拒|being used by another process|used by another process|sharing violation|另一个进程|正由另一|另一個程序')
 }
 
 function Invoke-LoadedHiveAction {
@@ -1921,11 +2074,12 @@ function Invoke-LoadedHiveAction {
     if (-not $actionOk) {
         $unavailable = Test-RegAccessUnavailable -Text ([string]$actionError)
     }
+    $inUseOnly = ([bool]$unavailable -and [bool]$outcome.Unloaded)
     return [pscustomobject]@{
         Loaded   = $true
         Cleaned  = $cleaned
         Unloaded = [bool]$outcome.Unloaded
-        InUse    = [bool]$unavailable
+        InUse    = $inUseOnly
         Failed   = (((-not $actionOk) -and (-not $unavailable)) -or (-not $outcome.Unloaded))
         Error    = $errorText
         HiveName = $hiveName
@@ -2039,13 +2193,20 @@ function Clear-UwpWindowHives {
             if ($hiveResult.Cleaned) {
                 $anyCleaned = $true
             }
-            if ($hiveResult.InUse) {
-                $anyInUse = $true
-                [void]$summary.InUseNotes.Add($file.Path + ' (' + $hiveResult.Error + ')')
-            }
-            elseif ($hiveResult.Failed) {
+            if ($hiveResult.Failed) {
                 $anyFailed = $true
-                [void]$summary.FailureNotes.Add($file.Path + ': ' + $hiveResult.Error)
+                $cleanErr = Format-SingleLineText -Text ([string]$hiveResult.Error)
+                [void]$summary.FailureNotes.Add($file.Path + ': ' + $cleanErr)
+            }
+            elseif ($hiveResult.InUse) {
+                $anyInUse = $true
+                $cleanErr = Format-SingleLineText -Text ([string]$hiveResult.Error)
+                if ([string]::IsNullOrEmpty($cleanErr)) {
+                    [void]$summary.InUseNotes.Add($file.Path)
+                }
+                else {
+                    [void]$summary.InUseNotes.Add($file.Path + ' (' + $cleanErr + ')')
+                }
             }
         }
         if ($anyLoaded) { $summary.Loaded = $summary.Loaded + 1 }
@@ -2185,17 +2346,87 @@ function Clear-VsCodeWindowState {
     return @(Edit-JsoncPropertiesFile -FilePath $path -Rules $rules)
 }
 
+function Test-IsReparseDirectory {
+    param($DirectoryInfo)
+    if ($null -eq $DirectoryInfo) {
+        return $false
+    }
+    return (($DirectoryInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+}
+
+function Find-ElectronWindowStateFilesUnderRoot {
+    param(
+        [Parameter(Mandatory = $true)][string]$RootPath,
+        [Parameter(Mandatory = $true)][string[]]$TargetNames,
+        [string[]]$ExcludeTopDirectories = @(),
+        [int]$MaxDepth = 3
+    )
+    $found = New-Object System.Collections.Generic.List[object]
+    $queue = New-Object System.Collections.Generic.Queue[object]
+    $rootInfo = $null
+    try {
+        $rootInfo = New-Object System.IO.DirectoryInfo $RootPath
+        if (-not $rootInfo.Exists) {
+            return @()
+        }
+    }
+    catch {
+        return @()
+    }
+    $queue.Enqueue([pscustomobject]@{ Dir = $rootInfo; Depth = 0 })
+    while ($queue.Count -gt 0) {
+        $current = $queue.Dequeue()
+        $dirInfo = $current.Dir
+        $depth = [int]$current.Depth
+        $files = @()
+        try {
+            $files = @($dirInfo.GetFiles())
+        }
+        catch {
+            $files = @()
+        }
+        foreach ($fileInfo in $files) {
+            if ($TargetNames -contains $fileInfo.Name) {
+                [void]$found.Add($fileInfo)
+            }
+        }
+        if ($depth -ge $MaxDepth) {
+            continue
+        }
+        $subDirs = @()
+        try {
+            $subDirs = @($dirInfo.GetDirectories())
+        }
+        catch {
+            $subDirs = @()
+        }
+        foreach ($subDir in $subDirs) {
+            if (Test-IsReparseDirectory -DirectoryInfo $subDir) {
+                continue
+            }
+            if ($depth -eq 0 -and ($ExcludeTopDirectories -contains $subDir.Name)) {
+                continue
+            }
+            $queue.Enqueue([pscustomobject]@{ Dir = $subDir; Depth = ($depth + 1) })
+        }
+    }
+    return @($found.ToArray())
+}
+
 function Clear-ElectronWindowStateFiles {
     $names = @('window-state.json', 'bounds-info.json', 'window-state-main.json', '.window-state.json')
     $deleted = New-Object System.Collections.Generic.List[string]
     $failures = New-Object System.Collections.Generic.List[object]
-    foreach ($root in @($env:AppData, $env:LocalAppData)) {
-        if ([string]::IsNullOrEmpty([string]$root) -or -not (Test-Path -LiteralPath $root)) {
+    $roots = @(
+        @{ Path = [string]$env:AppData; Exclude = @() },
+        @{ Path = [string]$env:LocalAppData; Exclude = @('Temp', 'Packages') }
+    )
+    foreach ($entry in $roots) {
+        $root = [string]$entry.Path
+        if ([string]::IsNullOrEmpty($root) -or -not (Test-Path -LiteralPath $root)) {
             continue
         }
-        $files = @(Get-ChildItem -LiteralPath $root -Recurse -Depth 3 -File -Force -ErrorAction SilentlyContinue | Where-Object {
-                $names -contains $_.Name
-            })
+        $files = @(Find-ElectronWindowStateFilesUnderRoot -RootPath $root -TargetNames $names -ExcludeTopDirectories $entry.Exclude -MaxDepth 3)
         foreach ($file in $files) {
             try {
                 Backup-FileOnce -FilePath $file.FullName
@@ -2226,7 +2457,7 @@ function Clear-QBittorrentGeometry {
     }
     try {
         $lines = @([System.IO.File]::ReadAllLines($path, [System.Text.Encoding]::UTF8))
-        $filtered = @($lines | Where-Object { $_ -notmatch '^.*Geometry=.*$' })
+        $filtered = @($lines | Where-Object { $_ -notmatch '^\s*(?![;#\[])[^=\r\n]*Geometry=' })
         if ($filtered.Count -eq $lines.Count) {
             return [pscustomobject]@{ Status = 'Unchanged'; Error = $null }
         }
@@ -2311,8 +2542,11 @@ try {
         }
         if (-not $autoRestart.Ok) {
             Add-WorkItem -List $work -Status 'Failed' -Code 'AutoRestartDisableFailed' -Subject ([string]$autoRestart.Error)
+            $explorerGone = [bool](Stop-ExplorerUntilGone -MaxAttempts 1)
         }
-        $explorerGone = [bool](Stop-ExplorerUntilGone)
+        else {
+            $explorerGone = [bool](Stop-ExplorerUntilGone)
+        }
     }
 
     if (-not $manageExplorer) {
@@ -2321,7 +2555,7 @@ try {
     }
     else {
         Write-Host $Ui.StepShell -ForegroundColor Yellow
-        if (Test-ProcessRunning -Name 'explorer') {
+        if ($explorerGone -and (Test-ProcessRunning -Name 'explorer')) {
             $explorerGone = [bool](Stop-ExplorerUntilGone)
         }
         if (-not $explorerGone -or (Test-ProcessRunning -Name 'explorer')) {
@@ -2333,7 +2567,7 @@ try {
             Add-WorkItem -List $work -Status 'Succeeded' -Code 'ExplorerStopped' -Subject ''
             try {
                 if ([string]::IsNullOrEmpty([string]$backupDir)) {
-                    $backupDir = New-TimestampedBackupDirectory -Root (Join-Path $PSScriptRoot 'backups')
+                    $backupDir = New-TimestampedBackupDirectory -Root (Get-BackupRootDirectory)
                 }
                 $shell = Clear-ExplorerWindowRegistry -BackupDirectory $backupDir
                 if ($shell.Ok) {
@@ -2414,7 +2648,7 @@ try {
         Write-Host $Ui.StepDisplay -ForegroundColor Yellow
         try {
             if ([string]::IsNullOrEmpty([string]$backupDir)) {
-                $backupDir = New-TimestampedBackupDirectory -Root (Join-Path $PSScriptRoot 'backups')
+                $backupDir = New-TimestampedBackupDirectory -Root (Get-BackupRootDirectory)
             }
             $display = Clear-DisplayTopology -BackupDirectory $backupDir
             if ($display.Ok) {

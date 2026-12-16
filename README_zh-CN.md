@@ -14,11 +14,11 @@
   - **UWP 配置单元**：挂载每个程序包的 `Settings\settings.dat`，若存在 `LocalState\ApplicationView` 则将其删除。若存在 `SystemAppData\Helium\User.dat`，会单独挂载该配置单元，并且只删除与窗口相关的数据：名为 `ApplicationView` 的项，以及名为 `iWindowPos*` 的项或值。脚本不会删除整个配置单元。传给 `reg` 的路径是独立参数。每个配置单元文件使用各自的临时 GUID 名称；某个配置单元无法卸载时，后续程序包仍使用各自的新名称。加载或查询出现 `Access is denied` / `拒绝访问`、共享冲突等情况时，按“使用中”跳过，而不记为硬失败。汇总会报告已尝试、已加载、已清理以及已跳过（使用中或失败）的程序包数量。
   - **Windows Terminal** 正式版（`Microsoft.WindowsTerminal_8wekyb3d8bbwe`）和预览版（`Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe`）：在 UWP 阶段执行（因此指定 `-OnlyUWP` 或 `-SkipThirdParty` 时也会处理）。能安全编辑时，删除 `settings.json` 根上的 `initialPosition`，以及 `state.json` 和 `elevated-state.json` 的 `persistedWindowLayouts` 中的 `initialPosition` 和 `initialSize`。`dismissedMessages`、标签布局等其他状态会保留。JSONC 无法安全编辑时会跳过并报告。
 - **多显示器拓扑缓存（可选）**：`-ResetDisplayTopology` 会先导出，再清除 `GraphicsDrivers\Configuration`、`Connectivity` 和 `ScaleFactors` 下的子项。未加上该开关时不会执行，与 `-OnlyUWP` 一起使用时也不会执行。
-- **第三方桌面应用**（指定 `-SkipThirdParty` 或 `-OnlyUWP` 时跳过）：从 JSON、JSONC 和 INI 文本中删除指定的窗口位置属性，其余内容保持原样，包括注释、键顺序和无关的值。只有在同名 `.bak` 还不存在时，才会在原文件旁创建备份，并以无 BOM 的 UTF-8 写回。
+- **第三方桌面应用**（指定 `-SkipThirdParty` 或 `-OnlyUWP` 时跳过）：从 JSON、JSONC 和 INI 文本中删除指定的窗口位置属性，其余内容保持原样，包括注释、键顺序和无关的值。只有在同名 `.bak` 还不存在时，才会在原文件旁创建备份，并通过同目录临时文件以无 BOM 的 UTF-8 原子替换写回。
   - Chromium 浏览器：Microsoft Edge、Google Chrome、Brave、Vivaldi、Opera 和 Opera GX。只删除 `browser.window_placement`、`browser.window_placement_popup` 和 `browser.app_window_placement`。只有在同一次运行会修改 Opera 配置时，才会关闭 Opera。
   - Visual Studio Code：`%APPDATA%\Code\User\globalStorage\storage.json` 中的 `windowsState`。
-  - 通用 Electron 应用：`%APPDATA%`（Roaming）和 `%LOCALAPPDATA%`（Local）下最多三层目录中的 `window-state.json`、`bounds-info.json`、`window-state-main.json` 和 `.window-state.json`。先按同样的一次性规则复制为 `.bak`，再删除原文件。脚本不会自动关闭通用的 Electron 应用进程。
-  - qBittorrent：`%APPDATA%\qBittorrent\qBittorrent.ini` 中包含 `Geometry=` 的行。
+  - 通用 Electron 应用：`%APPDATA%`（Roaming）和 `%LOCALAPPDATA%`（Local，跳过 `Temp` 与 `Packages`）下最多三层目录中的 `window-state.json`、`bounds-info.json`、`window-state-main.json` 和 `.window-state.json`（不跟随目录软链接或联接点）。先按同样的一次性规则复制为 `.bak`，再删除原文件。脚本不会自动关闭通用的 Electron 应用进程。
+  - qBittorrent：`%APPDATA%\qBittorrent\qBittorrent.ini` 中键名以 `Geometry` 结尾的配置项（保留注释以及仅在值中包含 `Geometry=` 的无关配置）。
 
 ## 运行要求
 
